@@ -20,6 +20,7 @@
 #include <QJsonDocument>
 #include <QLabel>
 #include <QMap>
+#include <QMenu>
 #include <QMessageBox>
 #include <QProgressDialog>
 #include <QPushButton>
@@ -61,6 +62,8 @@ struct Voice {
     QJsonObject snapshot;
 };
 
+enum class ScriptExport { Ordered, Wave, Subtitles };
+
 void execute(QSqlQuery &query)
 {
     if (!query.exec())
@@ -82,7 +85,7 @@ private:
     void assignVoice();
     void moveLine(int by);
     void submitRows(const QList<int> &rows);
-    void exportRows(bool merge);
+    void exportRows(ScriptExport format);
     QList<int> selection() const;
     QList<int> allRows() const;
     QString voiceName(const ScriptLine &line) const;
@@ -124,6 +127,8 @@ ScriptDialog::ScriptDialog(QWidget *parent, TaskScheduler &scheduler, QString la
         save(lines_);
 
     auto *layout = new QVBoxLayout(this);
+    auto *edit = ui::pageHeader(layout, this, QStringLiteral("台词表"));
+    layout->setContentsMargins(20, 16, 20, 15);
     table_ = new QTableWidget(this);
     table_->setColumnCount(4);
     table_->setHorizontalHeaderLabels({QStringLiteral("顺序"), QStringLiteral("声音"), QStringLiteral("台词"), QStringLiteral("状态")});
@@ -133,8 +138,6 @@ ScriptDialog::ScriptDialog(QWidget *parent, TaskScheduler &scheduler, QString la
     table_->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
     table_->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Stretch);
     table_->horizontalHeader()->setSectionResizeMode(3, QHeaderView::ResizeToContents);
-    layout->addWidget(table_, 1);
-    auto *edit = new QHBoxLayout;
     auto *generate = new QHBoxLayout;
     const auto button = [this](QHBoxLayout *row, const QString &name, auto action) {
         auto *control = new QPushButton(name, this);
@@ -153,8 +156,7 @@ ScriptDialog::ScriptDialog(QWidget *parent, TaskScheduler &scheduler, QString la
     button(edit, QStringLiteral("给所选行指定声音"), [this] { assignVoice(); });
     button(edit, QStringLiteral("上移"), [this] { moveLine(-1); });
     button(edit, QStringLiteral("下移"), [this] { moveLine(1); });
-    edit->addStretch();
-    layout->addLayout(edit);
+    layout->addWidget(table_, 1);
     auto *submit = button(generate, QStringLiteral("提交整表"), [this] { submitRows(allRows()); });
     submit->setObjectName("primary");
     button(generate, QStringLiteral("只重做所选"), [this] { submitRows(selection()); });
@@ -163,9 +165,24 @@ ScriptDialog::ScriptDialog(QWidget *parent, TaskScheduler &scheduler, QString la
         if (rows.size() == 1 && !results_.at(rows.first()).audio.isEmpty())
             play_(results_.at(rows.first()).audio);
     });
-    button(generate, QStringLiteral("按顺序导出"), [this] { exportRows(false); });
-    button(generate, QStringLiteral("合并 WAV"), [this] { exportRows(true); });
     generate->addStretch();
+    auto *audio = new QPushButton(QStringLiteral("导出音频"), this);
+    audio->setProperty("menuButton", true);
+    auto *exports = new QMenu(audio);
+    const auto addExport = [this, exports](const QString &label, ScriptExport kind) {
+        exports->addAction(label, this, [this, kind] {
+            try {
+                exportRows(kind);
+            } catch (const std::exception &error) {
+                message_->setText(QString::fromUtf8(error.what()));
+            }
+        });
+    };
+    addExport(QStringLiteral("按顺序导出"), ScriptExport::Ordered);
+    addExport(QStringLiteral("合并 WAV"), ScriptExport::Wave);
+    audio->setMenu(exports);
+    generate->addWidget(audio);
+    button(generate, QStringLiteral("导出 SRT"), [this] { exportRows(ScriptExport::Subtitles); });
     layout->addLayout(generate);
     message_ = ui::hint({}, this);
     layout->addWidget(message_);
@@ -384,7 +401,7 @@ void ScriptDialog::submitRows(const QList<int> &rows)
     message_->setText(QStringLiteral("已提交 %1 条台词。可在任务记录查看批次。").arg(snapshots.size()));
 }
 
-void ScriptDialog::exportRows(bool merge)
+void ScriptDialog::exportRows(ScriptExport format)
 {
     updateResults();
     QStringList incomplete;
@@ -404,7 +421,7 @@ void ScriptDialog::exportRows(bool merge)
             role.chop(1);
         const auto filename = QStringLiteral("%1_%2.wav").arg(row + 1, qMax(3, int(QString::number(lines_.size()).size())),
             10, QChar('0')).arg(role.isEmpty() ? QStringLiteral("声音") : role.left(80));
-        items.append({result.audio, result.digest, filename});
+        items.append({result.audio, result.digest, filename, lines_.at(row).text});
     }
     if (!incomplete.isEmpty()) {
         QMessageBox confirm(QMessageBox::Question, QStringLiteral("部分台词尚无成品"),
@@ -429,16 +446,23 @@ void ScriptDialog::exportRows(bool merge)
     QString target;
     QSet<QString> overwrite;
     int gap = 0;
-    if (merge) {
+    if (format != ScriptExport::Ordered) {
+        const bool subtitles = format == ScriptExport::Subtitles;
+        const auto suffix = subtitles ? QStringLiteral(".srt") : QStringLiteral(".wav");
+        const auto action = subtitles ? QStringLiteral("导出 SRT") : QStringLiteral("合并 WAV");
+        bool saved = false;
+        const auto previousGap = workspaceSetting("scriptExportGap").toInt(&saved);
         bool accepted = false;
-        gap = QInputDialog::getInt(this, QStringLiteral("合并 WAV"), QStringLiteral("句间停顿（毫秒）"),
-            250, 0, 10000, 10, &accepted);
+        gap = QInputDialog::getInt(this, action, QStringLiteral("句间停顿（毫秒）"),
+            saved ? qBound(0, previousGap, 10000) : 250, 0, 10000, 10, &accepted);
         if (!accepted)
             return;
-        target = QFileDialog::getSaveFileName(this, QStringLiteral("保存合并 WAV"), "script.wav", "WAV (*.wav)",
+        target = QFileDialog::getSaveFileName(this, action, "script" + suffix, subtitles ? "SRT (*.srt)" : "WAV (*.wav)",
             nullptr, QFileDialog::DontConfirmOverwrite);
-        if (!target.isEmpty() && !target.endsWith(".wav", Qt::CaseInsensitive))
-            target += ".wav";
+        if (!target.isEmpty() && !target.endsWith(suffix, Qt::CaseInsensitive))
+            target += suffix;
+        if (!target.isEmpty())
+            setWorkspaceSetting("scriptExportGap", QString::number(gap));
         if (QFileInfo(target).isFile())
             overwrite.insert(QFileInfo(target).fileName());
     } else {
@@ -456,7 +480,8 @@ void ScriptDialog::exportRows(bool merge)
             QStringLiteral("目标位置存在同名文件。是否覆盖 %1 个文件？").arg(overwrite.size())) != QMessageBox::Yes)
         return;
     std::atomic_bool cancelled = false;
-    QProgressDialog progress(QStringLiteral("正在校验并导出 WAV…"), QStringLiteral("取消"), 0, 0, this);
+    QProgressDialog progress(format == ScriptExport::Subtitles ? QStringLiteral("正在校验音频并导出字幕…")
+        : QStringLiteral("正在校验并导出 WAV…"), QStringLiteral("取消"), 0, 0, this);
     progress.setWindowModality(Qt::WindowModal);
     progress.setMinimumDuration(0);
     QFutureWatcher<QString> watcher;
@@ -464,8 +489,15 @@ void ScriptDialog::exportRows(bool merge)
     connect(&progress, &QProgressDialog::canceled, &wait, [&] { cancelled.store(true); });
     connect(&watcher, &QFutureWatcherBase::finished, &wait, &QEventLoop::quit);
     const auto future = QtConcurrent::run([&] {
-        return merge ? exportMergedWave(items, target, gap, !overwrite.isEmpty(), cancelled)
-            : exportOrderedWaves(items, target, overwrite, cancelled);
+        switch (format) {
+        case ScriptExport::Wave:
+            return exportMergedWave(items, target, gap, !overwrite.isEmpty(), cancelled);
+        case ScriptExport::Subtitles:
+            return exportScriptSubtitles(items, target, gap, !overwrite.isEmpty(), cancelled);
+        case ScriptExport::Ordered:
+            return exportOrderedWaves(items, target, overwrite, cancelled);
+        }
+        return QStringLiteral("未知导出格式。");
     });
     watcher.setFuture(future);
     if (!future.isFinished()) {

@@ -3,6 +3,7 @@
 #include "engine.h"
 #include "jobs.h"
 #include "recordings.h"
+#include "projectarchive.h"
 #include "resources.h"
 #include "ui.h"
 
@@ -29,8 +30,10 @@
 #include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
+#include <QLocale>
 #include <QMediaDevices>
 #include <QMediaPlayer>
+#include <QMenu>
 #include <QMessageBox>
 #include <QProgressDialog>
 #include <QPushButton>
@@ -130,6 +133,32 @@ private:
 };
 
 const QStringList fullTraining{"slice", "prepare", "train_sovits", "train_gpt"};
+const QMap<ClipHealthIssue, QString> healthLabels{
+    {ClipHealthIssue::None, QStringLiteral("全部片段")},
+    {ClipHealthIssue::EmptyText, QStringLiteral("空标注")},
+    {ClipHealthIssue::InvalidAnnotation, QStringLiteral("标注格式错误")},
+    {ClipHealthIssue::MissingAudio, QStringLiteral("缺少或读不到文件")},
+    {ClipHealthIssue::UndecodableAudio, QStringLiteral("无法解码")},
+    {ClipHealthIssue::Excluded, QStringLiteral("已排除")},
+};
+
+QStringList projectFamilies(const EngineInstallation &installation)
+{
+    auto families = installation.families(fullTraining);
+    if (!families.isEmpty() || (installation.testScope.isEmpty() && installation.localResults.isEmpty()))
+        return families;
+    const auto available = [&](const QString &operation, const QString &family, const QString &language = {}) {
+        return ((installation.includesTest(operation, family, language) && installation.issue(operation, family, language).isEmpty())
+            || installation.locallyVerified(operation, family, language));
+    };
+    const bool packageTools = available("slice", {}) || available("asr", {}, "zh") || available("asr", {}, "yue");
+    for (const auto &family : adapterFamilies(installation.adapter)) {
+        if (packageTools || available("prepare", family) || available("train_sovits", family) || available("train_gpt", family)
+            || available("resume_sovits", family) || available("resume_gpt", family))
+            families.append(family);
+    }
+    return families;
+}
 
 QString newId()
 {
@@ -200,6 +229,33 @@ auto recordingTask(QWidget *owner, const QString &title, int total, const Work &
     return future.result();
 }
 
+template <typename Work>
+auto projectArchiveTask(QWidget *owner, const QString &title, const Work &work)
+{
+    auto [result, error] = recordingTask(owner, title, 0, [&](const std::atomic_bool &cancel, std::atomic_int &) {
+        using Result = decltype(work(cancel));
+        try {
+            return std::pair<Result, QString>(work(cancel), {});
+        } catch (const std::exception &failure) {
+            return std::pair<Result, QString>(Result{}, QString::fromUtf8(failure.what()));
+        }
+    });
+    require(error.isEmpty(), error);
+    return result;
+}
+
+QString archiveSummary(const ProjectArchivePreview &preview)
+{
+    auto summary = QStringLiteral("%1\n原始录音 %2 个 · 切片 %3 个 · 标注 %4 份\n权重 %5 条 · 参考音频 %6 个 · 声音预设 %7 项\n成品 %8 条 · 缺失项 %9 个")
+        .arg(preview.name).arg(preview.counts.value("raw") + preview.counts.value("raw_pending"))
+        .arg(preview.counts.value("clips")).arg(preview.counts.value("annotation")).arg(preview.counts.value("weights"))
+        .arg(preview.counts.value("references")).arg(preview.counts.value("voices"))
+        .arg(preview.counts.value("results")).arg(preview.missing.size());
+    if (preview.counts.contains("training") || preview.counts.contains("checkpoints"))
+        summary += QStringLiteral("\n训练产物 %1 个 · 检查点 %2 个").arg(preview.counts.value("training")).arg(preview.counts.value("checkpoints"));
+    return summary;
+}
+
 bool advanceReview(const QKeyEvent &event)
 {
     return (event.key() == Qt::Key_Return || event.key() == Qt::Key_Enter)
@@ -240,53 +296,109 @@ TrainingPanel::TrainingPanel(QString root, TaskScheduler &scheduler, std::functi
     execute(query);
 
     auto *layout = new QVBoxLayout(this);
-    ui::pageHeader(layout, this, QStringLiteral("训练项目"));
-    auto *selection = new QHBoxLayout;
-    projects_ = new QComboBox(this);
+    auto *header = ui::pageHeader(layout, this, QStringLiteral("训练项目"));
+    auto *projectBar = new QWidget(this);
+    projectBar->setObjectName("toolbar");
+    auto *selection = new QHBoxLayout(projectBar);
+    selection->setContentsMargins(12, 9, 12, 9);
+    projects_ = new QComboBox(projectBar);
     projects_->setPlaceholderText(QStringLiteral("创建或选择训练项目"));
     projects_->setAccessibleName(QStringLiteral("选择训练项目"));
     ui::fitComboBox(projects_, 15);
+    auto *projectLabel = new QLabel(QStringLiteral("当前项目"), projectBar);
+    projectLabel->setObjectName("fieldLabel");
+    projectLabel->setBuddy(projects_);
+    selection->addWidget(projectLabel);
     selection->addWidget(projects_, 1);
-    layout->addLayout(selection);
-    stage_ = ui::hint({}, this);
-    stage_->setObjectName("stageHint");
-    layout->addWidget(stage_);
+    selection->addSpacing(6);
+    stage_ = ui::hint({}, projectBar);
+    selection->addWidget(stage_, 2);
+    layout->addWidget(projectBar);
+    auto *compatibility = new QHBoxLayout;
     compatibilityStatus_ = ui::hint({}, this);
-    layout->addWidget(compatibilityStatus_);
-    compatibilityActions_ = ui::engineCompatibilityActions(this, [this] { emit engineDetailsRequested(); },
-        [this] { emit engineRecheckRequested(); }, [this] { emit engineSwitchRequested(); });
-    layout->addWidget(compatibilityActions_);
+    compatibility->addWidget(compatibilityStatus_, 1);
+    compatibilityActions_ = new ui::EngineCompatibilityActions(this, [this] { emit engineDetailsRequested(); },
+        [this] { emit engineRecheckRequested(); }, [this] { emit engineSwitchRequested(); },
+        [this] { emit engineAdaptationRequested(); });
+    compatibility->addWidget(compatibilityActions_, 0, Qt::AlignVCenter);
+    layout->addLayout(compatibility);
     status_ = ui::hint({}, this);
-    const auto button = [this](QHBoxLayout *row, const QString &label, auto action) {
-        auto *control = new QPushButton(label, this);
-        row->addWidget(control);
-        connect(control, &QPushButton::clicked, this, [this, action] {
+    const auto run = [this](auto action) {
+        return [this, action] {
             try {
                 action();
             } catch (const std::exception &error) {
                 status_->setText(QString::fromUtf8(error.what()));
             }
-        });
+        };
+    };
+    const auto button = [this, run](QHBoxLayout *row, const QString &label, auto action) {
+        auto *control = new QPushButton(label, this);
+        row->addWidget(control);
+        connect(control, &QPushButton::clicked, this, run(action));
         return control;
     };
-    create_ = button(selection, QStringLiteral("新建项目"), [this] { addProject(); });
+    create_ = button(header, QStringLiteral("新建项目"), [this] { addProject(); });
+    auto *projectActions = new QPushButton(QStringLiteral("项目管理"), this);
+    projectActions->setProperty("menuButton", true);
+    auto *projectMenu = new QMenu(projectActions);
+    backup_ = projectMenu->addAction(QStringLiteral("备份项目"));
+    restore_ = projectMenu->addAction(QStringLiteral("恢复项目"));
+    connect(backup_, &QAction::triggered, this, run([this] { backupProject(); }));
+    connect(restore_, &QAction::triggered, this, run([this] { restoreProject(); }));
+    projectActions->setMenu(projectMenu);
+    header->addWidget(projectActions);
+    failureStatus_ = ui::hint({}, this);
+    layout->addWidget(failureStatus_);
+    auto *failureActions = new QHBoxLayout;
+    failureLog_ = button(failureActions, QStringLiteral("打开本次任务日志"), [this] {
+        const auto path = checkedPath(failedLog_);
+        require(QFileInfo(path).isFile() && QDesktopServices::openUrl(QUrl::fromLocalFile(path)),
+            QStringLiteral("无法打开本次任务日志。"));
+    });
+    failureClip_ = button(failureActions, QStringLiteral("定位报告中的片段"), [this] {
+        for (int row = 0; row < labels_->rowCount(); ++row) {
+            if (labels_->item(row, 0)->data(Qt::UserRole + 1).toString() != failedClipId_)
+                continue;
+            pendingOnly_->setChecked(false);
+            healthFilter_ = ClipHealthIssue::None;
+            updateReviewFilter();
+            labels_->setCurrentCell(row, 0);
+            labels_->scrollToItem(labels_->item(row, 0));
+            labels_->setFocus(Qt::ShortcutFocusReason);
+            return;
+        }
+        status_->setText(QStringLiteral("报告中的片段已不在此项目的当前素材中。"));
+    });
+    failureActions->addStretch();
+    layout->addLayout(failureActions);
     auto *files = new QHBoxLayout;
+    files->addWidget(ui::sectionTitle(QStringLiteral("录音与标注"), this), 1);
     recordings_ = button(files, QStringLiteral("导入录音"), [this] { importAudio(false); });
     slice_ = button(files, QStringLiteral("切片"), [this] { submit("slice"); });
-    button(files, QStringLiteral("导入已切片录音"), [this] { importAudio(true); });
     transcribe_ = button(files, QStringLiteral("中文转写"), [this] { submit("asr"); });
-    button(files, QStringLiteral("导入标注"), [this] {
+    auto *importMore = new QPushButton(QStringLiteral("更多导入"), this);
+    importMore->setObjectName("quiet");
+    importMore->setProperty("menuButton", true);
+    auto *importMenu = new QMenu(importMore);
+    auto *importClips = importMenu->addAction(QStringLiteral("导入已切片录音"));
+    auto *importLabels = importMenu->addAction(QStringLiteral("导入标注"));
+    connect(importClips, &QAction::triggered, this, run([this] { importAudio(true); }));
+    connect(importLabels, &QAction::triggered, this, run([this] {
         require(!busy(), QStringLiteral("请等待当前阶段完成"));
         const auto path = QFileDialog::getOpenFileName(this, QStringLiteral("导入已有标注"), {}, "List (*.list *.txt)");
         if (!path.isEmpty())
             loadLabels(path);
-    });
+    }));
+    importMore->setMenu(importMenu);
+    files->addWidget(importMore);
     layout->addLayout(files);
 
     labels_ = new QTableWidget(0, 4, this);
     labels_->setHorizontalHeaderLabels({QStringLiteral("片段"), QStringLiteral("语言"), QStringLiteral("状态"), QStringLiteral("文本")});
     labels_->setAccessibleName(QStringLiteral("音频切片与标注"));
     labels_->setToolTip(QStringLiteral("双击文本开始校对，右键打开片段操作。"));
+    labels_->setMinimumHeight(96);
     ui::styleTable(labels_);
     labels_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Interactive);
     labels_->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
@@ -349,6 +461,16 @@ TrainingPanel::TrainingPanel(QString root, TaskScheduler &scheduler, std::functi
             playback->setText(QString::fromUtf8(error.what()));
         }
     });
+    auto *openClipFolder = new QAction(QStringLiteral("打开录音位置"), this);
+    connect(openClipFolder, &QAction::triggered, this, [selectedClip, this] {
+        try {
+            const auto clip = QFileInfo(checkedPath(selectedClip()));
+            require(clip.dir().exists() && QDesktopServices::openUrl(QUrl::fromLocalFile(clip.absolutePath())),
+                QStringLiteral("无法打开录音所在目录。"));
+        } catch (const std::exception &error) {
+            status_->setText(QString::fromUtf8(error.what()));
+        }
+    });
     auto *editClip = button(labelsActions, QStringLiteral("编辑文本"), [this] {
         require(!busy(), QStringLiteral("请等待当前阶段完成"));
         if (auto *item = labels_->item(ui::selectedRow(labels_), 3)) {
@@ -363,6 +485,8 @@ TrainingPanel::TrainingPanel(QString root, TaskScheduler &scheduler, std::functi
             auto *state = labels_->item(row, 2);
             state->setText(state->text() == QStringLiteral("已排除") ? QStringLiteral("待校对") : QStringLiteral("已排除"));
             reviewsDirty_ = true;
+            healthEdited_ = true;
+            refreshHealthSummary();
             updateReviewFilter();
         }
     });
@@ -375,6 +499,7 @@ TrainingPanel::TrainingPanel(QString root, TaskScheduler &scheduler, std::functi
         playClip->setText(playing ? QStringLiteral("暂停试听") : QStringLiteral("试听片段"));
         playClip->setEnabled(selected);
         openClip->setEnabled(selected);
+        openClipFolder->setEnabled(selected);
         editClip->setEnabled(canEdit);
         excludeClip->setEnabled(canEdit);
     };
@@ -399,19 +524,57 @@ TrainingPanel::TrainingPanel(QString root, TaskScheduler &scheduler, std::functi
         player_->setSource({});
         playback->setText(QStringLiteral("选中一条片段可试听。"));
     });
-    ui::enableRowMenu(labels_, {playClip, editClip, excludeClip}, {openClip});
-    button(labelsActions, QStringLiteral("保存标注"), [this] { saveLabels(); });
+    ui::enableRowMenu(labels_, {playClip, editClip, excludeClip}, {openClip, openClipFolder});
+    button(labelsActions, QStringLiteral("保存标注"), [this] {
+        saveLabels();
+        checkDataHealth();
+    });
     saveNext_ = button(labelsActions, QStringLiteral("保存并下一条"), [this] { saveAndAdvance(); });
     saveNext_->setToolTip(QStringLiteral("Ctrl+Enter 保存校对并移动到下一条可见片段"));
+    auto *clipActions = new QPushButton(QStringLiteral("片段操作"), this);
+    clipActions->setObjectName("quiet");
+    clipActions->setProperty("menuButton", true);
+    auto *clipMenu = new QMenu(clipActions);
+    clipMenu->addActions({openClip, openClipFolder});
+    clipActions->setMenu(clipMenu);
+    labelsActions->addWidget(clipActions);
     labels_->setItemDelegate(new ReviewDelegate(saveNext_, labels_));
     labels_->installEventFilter(this);
     labels_->viewport()->installEventFilter(this);
-    prepare_ = button(labelsActions, QStringLiteral("准备数据"), [this] {
+    labelsActions->addStretch();
+    layout->addLayout(labelsActions);
+
+    auto *trainingCard = new QWidget(this);
+    trainingCard->setObjectName("card");
+    auto *trainingLayout = new QVBoxLayout(trainingCard);
+    trainingLayout->setContentsMargins(13, 10, 13, 10);
+    trainingLayout->setSpacing(7);
+    auto *dataActions = new QHBoxLayout;
+    dataActions->addWidget(ui::sectionTitle(QStringLiteral("训练配置"), trainingCard), 1);
+    checkData_ = button(dataActions, QStringLiteral("检查训练数据"), [this] { checkDataHealth(); });
+    prepare_ = button(dataActions, QStringLiteral("准备数据"), [this] {
+        if (!checkDataHealth())
+            return;
         saveLabels();
         submit("prepare");
     });
-    labelsActions->addStretch();
-    layout->addLayout(labelsActions);
+    trainingLayout->addLayout(dataActions);
+    auto *healthRow = new QHBoxLayout;
+    for (auto item = healthLabels.cbegin(); item != healthLabels.cend(); ++item) {
+        const auto issue = item.key();
+        auto *action = button(healthRow, item.value(), [this, issue] {
+            healthFilter_ = issue;
+            pendingOnly_->setChecked(false);
+            updateReviewFilter();
+        });
+        action->hide();
+        healthActions_.insert(issue, action);
+    }
+    healthRow->addStretch();
+    trainingLayout->addLayout(healthRow);
+    healthSummary_ = ui::hint({}, this);
+    healthSummary_->hide();
+    trainingLayout->addWidget(healthSummary_);
     auto *playbackRow = new QHBoxLayout;
     playbackRow->addWidget(playback, 1);
     pendingOnly_ = new QCheckBox(QStringLiteral("只看待校对"), this);
@@ -419,7 +582,11 @@ TrainingPanel::TrainingPanel(QString root, TaskScheduler &scheduler, std::functi
     playbackRow->addWidget(pendingOnly_);
     playbackRow->addWidget(loop);
     playbackRow->addWidget(outputChoice);
-    connect(pendingOnly_, &QCheckBox::toggled, this, &TrainingPanel::updateReviewFilter);
+    connect(pendingOnly_, &QCheckBox::toggled, this, [this](bool pendingOnly) {
+        if (pendingOnly)
+            healthFilter_ = ClipHealthIssue::None;
+        updateReviewFilter();
+    });
     connect(loop, &QCheckBox::toggled, this, [this](bool enabled) {
         player_->setLoops(enabled ? QMediaPlayer::Infinite : QMediaPlayer::Once);
     });
@@ -427,6 +594,8 @@ TrainingPanel::TrainingPanel(QString root, TaskScheduler &scheduler, std::functi
         if (item->column() != 1 && item->column() != 3)
             return;
         reviewsDirty_ = true;
+        healthEdited_ = true;
+        refreshHealthSummary();
         auto *state = labels_->item(item->row(), 2);
         if (state && state->text() != QStringLiteral("已排除"))
             state->setText(QStringLiteral("待校对"));
@@ -434,6 +603,8 @@ TrainingPanel::TrainingPanel(QString root, TaskScheduler &scheduler, std::functi
     layout->addLayout(playbackRow);
 
     auto *training = new QHBoxLayout;
+    restoreTraining_ = button(training, QStringLiteral("校验并载入训练资料"), [this] { restoreTraining(); });
+    restoreTraining_->hide();
     gpu_ = new QComboBox(this);
     gpu_->setObjectName("trainingDevice");
     gpu_->setAccessibleName(QStringLiteral("训练设备"));
@@ -463,8 +634,8 @@ TrainingPanel::TrainingPanel(QString root, TaskScheduler &scheduler, std::functi
     for (auto *control : {batch_, epochs_})
         connect(control, &QSpinBox::valueChanged, this, [this] { showState(); });
     preview_ = button(training, QStringLiteral("保存声音"), [this] { importVoice(); });
-    training->addStretch();
-    layout->addLayout(training);
+    trainingLayout->addLayout(training);
+    layout->addWidget(trainingCard);
     layout->addWidget(status_);
 
     connect(projects_, &QComboBox::currentIndexChanged, this, [this] {
@@ -514,7 +685,7 @@ void TrainingPanel::addProject()
     dialog.setWindowTitle(QStringLiteral("新建训练项目"));
     QFormLayout form(&dialog);
     const auto installation = scheduler_.compatibility().inspect(launcher_());
-    const auto available = installation.families(fullTraining);
+    const auto available = projectFamilies(installation);
     require(!available.isEmpty(), QStringLiteral("此整合包没有可完成全部训练阶段的模型家族。请查看引擎详情。"));
     auto *name = new QLineEdit(&dialog);
     auto *speaker = new QLineEdit("Speaker", &dialog);
@@ -554,6 +725,101 @@ void TrainingPanel::saveProject(const QJsonObject &project)
     execute(query);
     if (projects_->currentData().toString() == project.value("id").toString())
         project_ = project;
+}
+
+void TrainingPanel::backupProject()
+{
+    require(!project_.isEmpty() && !busy(), QStringLiteral("请先选择项目并等待任务结束。"));
+    QMessageBox options(QMessageBox::Question, QStringLiteral("备份项目"),
+        QStringLiteral("是否把关联的合成成品一起备份？"), QMessageBox::Cancel, this);
+    auto *include = options.addButton(QStringLiteral("包含成品"), QMessageBox::YesRole);
+    auto *omit = options.addButton(QStringLiteral("只备份项目资料"), QMessageBox::NoRole);
+    auto *training = new QCheckBox(QStringLiteral("包含训练产物和检查点"), &options);
+    options.setCheckBox(training);
+    options.setDefaultButton(omit);
+    options.exec();
+    if (options.clickedButton() != include && options.clickedButton() != omit)
+        return;
+    auto snapshot = project_;
+    snapshot["reviews"] = reviewDrafts();
+    const bool includeOutputs = options.clickedButton() == include;
+    const bool includeTraining = training->isChecked();
+    const auto plan = projectArchiveTask(this, QStringLiteral("正在读取项目和核对文件摘要…"),
+        [&](const auto &cancel) { return planProjectArchive(root_, snapshot, includeOutputs, includeTraining, cancel); });
+    const auto preview = projectArchivePreview(plan);
+    QMessageBox confirm(QMessageBox::Information, QStringLiteral("备份预览"),
+        archiveSummary(preview) + QStringLiteral("\n备份包大小 %1").arg(QLocale().formattedDataSize(preview.archiveBytes)),
+        QMessageBox::Save | QMessageBox::Cancel, this);
+    confirm.setTextFormat(Qt::PlainText);
+    if (!preview.missing.isEmpty())
+        confirm.setDetailedText(preview.missing.join('\n'));
+    if (confirm.exec() != QMessageBox::Save)
+        return;
+    QFileDialog chooser(this, QStringLiteral("保存项目备份"), QString(), QStringLiteral("EZ 项目备份 (*.ez-project)"));
+    chooser.setAcceptMode(QFileDialog::AcceptSave);
+    chooser.setDefaultSuffix("ez-project");
+    chooser.selectFile(QStringLiteral("项目备份.ez-project"));
+    if (chooser.exec() != QDialog::Accepted)
+        return;
+    const auto path = chooser.selectedFiles().constFirst();
+    projectArchiveTask(this, QStringLiteral("正在写入项目备份…"), [&](const auto &cancel) {
+        writeProjectArchive(path, plan, cancel);
+        return true;
+    });
+    status_->setText(QStringLiteral("已保存项目备份 · %1").arg(QDir::toNativeSeparators(path)));
+}
+
+void TrainingPanel::restoreProject()
+{
+    require(!scheduler_.running(), QStringLiteral("请等待当前任务结束后再恢复项目。"));
+    const auto path = QFileDialog::getOpenFileName(this, QStringLiteral("选择项目备份"), QString(),
+        QStringLiteral("EZ 项目备份 (*.ez-project)"));
+    if (path.isEmpty())
+        return;
+    const auto preview = inspectProjectArchive(path);
+    const auto destination = QDir::toNativeSeparators(root_ + "/projects");
+    QString details = archiveSummary(preview) + QStringLiteral("\n目标目录 %1\n所需空间上限 %2")
+        .arg(destination, QLocale().formattedDataSize(preview.restoreBytes));
+    if (projects_->findText(preview.name, Qt::MatchFixedString) >= 0)
+        details += QStringLiteral("\n已有同名项目。恢复后两个项目分别保留。");
+    if (preview.counts.contains("training") || preview.counts.contains("checkpoints"))
+        details += QStringLiteral("\n恢复后可选择目标整合包并校验训练资料。");
+    QMessageBox confirm(QMessageBox::Question, QStringLiteral("恢复预览"), details,
+        QMessageBox::RestoreDefaults | QMessageBox::Cancel, this);
+    confirm.setTextFormat(Qt::PlainText);
+    confirm.button(QMessageBox::RestoreDefaults)->setText(QStringLiteral("恢复为独立项目"));
+    confirm.setDefaultButton(QMessageBox::Cancel);
+    if (!preview.missing.isEmpty())
+        confirm.setDetailedText(preview.missing.join('\n'));
+    if (confirm.exec() != QMessageBox::RestoreDefaults)
+        return;
+    const auto restored = projectArchiveTask(this, QStringLiteral("正在校验并恢复项目…"), [&](const auto &cancel) {
+        return restoreProjectArchive(root_, path, preview.manifestDigest, cancel);
+    });
+    projects_->addItem(restored.value("name").toString(), restored.value("id").toString());
+    projects_->setCurrentIndex(projects_->count() - 1);
+    status_->setText(QStringLiteral("项目已恢复 · %1").arg(restored.value("name").toString()));
+}
+
+void TrainingPanel::restoreTraining()
+{
+    require(!scheduler_.running() && !busy(), QStringLiteral("请等待任务结束。"));
+    require(!reviewsDirty_, QStringLiteral("请先保存或撤销当前校对改动。变更标注后需要重新准备数据。"));
+    const auto launcher = launcher_();
+    const auto installation = scheduler_.compatibility().inspect(launcher);
+    const auto operation = nextTrainingStage();
+    const bool hasCheckpoint = project_.value("archived_training").toObject().value("receipt").isObject();
+    const auto issue = installation.issue(hasCheckpoint ? "resume_" + operation.mid(6) : operation,
+        project_.value("family").toString());
+    require(issue.isEmpty(), issue);
+    const auto snapshot = project_;
+    const auto restored = projectArchiveTask(this, QStringLiteral("正在校验训练产物和检查点…"), [&](const auto &cancel) {
+        return attachProjectTraining(root_, snapshot, launcher, installation.adapter, cancel);
+    });
+    loadProject();
+    const auto epoch = restored.value("restored_resume_epoch").toInt();
+    status_->setText(epoch > 0 ? QStringLiteral("检查点已通过校验。可从第 %1 轮继续训练。").arg(epoch + 1)
+        : QStringLiteral("训练数据已通过校验，可开始训练。"));
 }
 
 void TrainingPanel::loadProject()
@@ -719,19 +985,45 @@ void TrainingPanel::importAudio(bool clips)
 void TrainingPanel::readClips()
 {
     const QSignalBlocker block(labels_);
+    hasHealth_ = false;
+    healthFilter_ = ClipHealthIssue::None;
+    refreshHealthSummary();
     labels_->setRowCount(0);
     const auto path = project_.value("clips").toString();
     if (path.isEmpty())
         return;
-    const auto clips = QDir(checkedPath(path)).entryInfoList({"*.wav"}, QDir::Files | QDir::NoSymLinks, QDir::Name);
+    const QDir folder(checkedPath(path));
+    QMap<QString, QString> names;
+    const auto remember = [&](const QString &name) {
+        if (QFileInfo(name).fileName() == name && name.endsWith(".wav", Qt::CaseInsensitive)
+            && !names.contains(name.toCaseFolded()))
+            names.insert(name.toCaseFolded(), name);
+    };
+    for (const auto &name : folder.entryList({"*.wav"}, QDir::Files | QDir::NoSymLinks))
+        remember(name);
+    for (const auto &name : project_.value("clip_ids").toObject().keys())
+        remember(name);
+    const auto annotation = project_.value("annotation").toString();
+    if (!annotation.isEmpty()) {
+        QFile labels(checkedPath(annotation));
+        if (labels.open(QIODevice::ReadOnly)) {
+            while (!labels.atEnd()) {
+                const auto fields = QString::fromUtf8(labels.readLine()).split('|');
+                const auto reference = QFileInfo(QDir::fromNativeSeparators(fields.first()));
+                if (reference.absolutePath().compare(folder.absolutePath(), Qt::CaseInsensitive) == 0)
+                    remember(reference.fileName());
+            }
+        }
+    }
     const auto reviewed = project_.value("reviews").toObject();
-    for (const auto &clip : clips) {
+    for (const auto &name : names) {
         const auto row = labels_->rowCount();
         labels_->insertRow(row);
-        auto *item = new QTableWidgetItem(clip.fileName());
+        auto *item = new QTableWidgetItem(name);
         item->setFlags(item->flags() & ~Qt::ItemIsEditable);
-        item->setData(Qt::UserRole, checkedPath(clip.absoluteFilePath()));
-        const auto id = clipId(clip.fileName());
+        item->setData(Qt::UserRole, folder.filePath(name));
+        item->setToolTip(QDir::toNativeSeparators(folder.filePath(name)));
+        const auto id = clipId(name);
         item->setData(Qt::UserRole + 1, id);
         labels_->setItem(row, 0, item);
         const auto draft = reviewed.value(id).toObject();
@@ -766,10 +1058,72 @@ QJsonObject TrainingPanel::reviewDrafts() const
 
 void TrainingPanel::updateReviewFilter()
 {
+    const auto matches = health_.issues.value(healthFilter_);
     for (int row = 0; row < labels_->rowCount(); ++row) {
-        labels_->setRowHidden(row, pendingOnly_->isChecked()
-            && labels_->item(row, 2)->text() != QStringLiteral("待校对"));
+        const bool pending = labels_->item(row, 2)->text() == QStringLiteral("待校对");
+        const auto id = labels_->item(row, 0)->data(Qt::UserRole + 1).toString();
+        labels_->setRowHidden(row, (pendingOnly_->isChecked() && !pending)
+            || (healthFilter_ != ClipHealthIssue::None && !matches.contains(id)));
     }
+}
+
+bool TrainingPanel::checkDataHealth()
+{
+    require(!busy() && labels_->rowCount() > 0, QStringLiteral("请准备切片或等待当前任务完成"));
+    QList<TrainingClip> clips;
+    for (int row = 0; row < labels_->rowCount(); ++row) {
+        const auto *item = labels_->item(row, 0);
+        clips.append({item->data(Qt::UserRole + 1).toString(), item->data(Qt::UserRole).toString(),
+            labels_->item(row, 1)->text(), labels_->item(row, 3)->text(),
+            labels_->item(row, 2)->text() == QStringLiteral("已排除")});
+    }
+    auto checked = recordingTask(this, QStringLiteral("正在检查训练标注和音频…"), int(clips.size()),
+        [&](const auto &cancel, auto &completed) { return checkTrainingClips(clips, cancel, completed); });
+    if (checked.cancelled) {
+        status_->setText(QStringLiteral("已取消训练数据检查。"));
+        return false;
+    }
+    health_ = std::move(checked);
+    hasHealth_ = true;
+    healthEdited_ = false;
+    if (healthFilter_ != ClipHealthIssue::None && health_.issues.value(healthFilter_).isEmpty())
+        healthFilter_ = ClipHealthIssue::None;
+    refreshHealthSummary();
+    updateReviewFilter();
+    const auto excludedOnly = health_.issues.isEmpty() || (health_.issues.size() == 1
+        && health_.issues.contains(ClipHealthIssue::Excluded));
+    if (health_.valid + health_.unconfirmedAudio < 2 || !excludedOnly) {
+        status_->setText(QStringLiteral("请修正或排除异常片段，并保留至少两段有效录音。"));
+        return false;
+    }
+    status_->setText(QStringLiteral("训练数据检查完成。"));
+    return true;
+}
+
+void TrainingPanel::refreshHealthSummary()
+{
+    healthSummary_->setVisible(hasHealth_);
+    checkData_->setText(hasHealth_ ? QStringLiteral("复查训练数据") : QStringLiteral("检查训练数据"));
+    for (auto item = healthActions_.cbegin(); item != healthActions_.cend(); ++item) {
+        const auto issue = item.key();
+        auto *action = item.value();
+        const auto count = health_.issues.value(issue).size();
+        action->setVisible(hasHealth_ && (issue == ClipHealthIssue::None || count > 0));
+        if (issue != ClipHealthIssue::None)
+            action->setText(QStringLiteral("%1 %2").arg(healthLabels.value(issue)).arg(count));
+    }
+    if (!hasHealth_)
+        return;
+    auto summary = QStringLiteral("有效片段 %1 · 音频总时长 %2 秒").arg(health_.valid).arg(health_.durationUs / 1000000.0, 0, 'f', 2);
+    if (health_.unconfirmedAudio > 0)
+        summary += QStringLiteral(" · %1 段交由引擎核对解码").arg(health_.unconfirmedAudio);
+    for (auto item = healthLabels.cbegin(); item != healthLabels.cend(); ++item) {
+        if (item.key() != ClipHealthIssue::None && health_.issues.value(item.key()).isEmpty())
+            summary += QStringLiteral(" · %1 0").arg(item.value());
+    }
+    if (healthEdited_)
+        summary += QStringLiteral("\n标注或排除项有变化，复查可更新统计。");
+    healthSummary_->setText(summary);
 }
 
 void TrainingPanel::saveAndAdvance()
@@ -779,8 +1133,7 @@ void TrainingPanel::saveAndAdvance()
     require(row >= 0, QStringLiteral("请选择要保存的片段"));
     const auto text = labels_->item(row, 3)->text().trimmed();
     const auto language = labels_->item(row, 1)->text().trimmed().toLower();
-    const QStringList languages{"zh", "en", "ja", "yue", "ko"};
-    require(!text.isEmpty() && !text.contains('|') && !text.contains('\n') && languages.contains(language),
+    require(trainingAnnotationIssue(text, language) == ClipHealthIssue::None,
         QStringLiteral("请填写有效的文本和语言。"));
     labels_->item(row, 2)->setText(QStringLiteral("已校对"));
     auto state = project_;
@@ -908,6 +1261,8 @@ void TrainingPanel::loadLabels(const QString &path, bool automatic)
     }
     if (imported)
         reviewsDirty_ = true;
+    healthEdited_ = true;
+    refreshHealthSummary();
     updateReviewFilter();
     status_->setText(QStringLiteral("已载入 %1 条标注，可试听校对。").arg(matches.size()));
 }
@@ -916,14 +1271,13 @@ void TrainingPanel::saveLabels()
 {
     require(!busy() && labels_->rowCount() > 0, QStringLiteral("请准备切片或等待当前任务完成"));
     QStringList rows;
-    const QStringList supported{"zh", "en", "ja", "yue", "ko"};
     for (int row = 0; row < labels_->rowCount(); ++row) {
         if (labels_->item(row, 2)->text() == QStringLiteral("已排除"))
             continue;
         const auto ref = checkedPath(labels_->item(row, 0)->data(Qt::UserRole).toString());
         const auto lang = labels_->item(row, 1)->text().trimmed().toLower();
         const auto text = labels_->item(row, 3)->text().trimmed();
-        require(!text.isEmpty() && !text.contains('|') && !text.contains('\n') && supported.contains(lang),
+        require(trainingAnnotationIssue(text, lang) == ClipHealthIssue::None,
                 QStringLiteral("第 %1 条标注缺少文本、语言无效或含保留分隔符").arg(row + 1));
         rows.append(QStringList{ref, project_.value("speaker").toString(), lang, text}.join('|'));
     }
@@ -1233,66 +1587,78 @@ void TrainingPanel::showEvent(QShowEvent *event)
 void TrainingPanel::showState()
 {
     const auto active = busy();
+    refreshFailure(active);
     const auto launcher = launcher_();
     const auto installation = scheduler_.compatibility().inspect(launcher);
     const auto family = project_.value("family").toString();
     const auto language = project_.value("language") == "yue" ? "yue" : "zh";
     const auto trainingStage = nextTrainingStage();
-    const auto training = installation.issue(trainingStage, family);
+    const auto training = installation.check(trainingStage, family);
     const auto resumeIssue = installation.issue("resume_" + trainingStage.mid(6), family);
     const auto device = deviceIssue();
     const auto resumeJobId = !active && resumeIssue.isEmpty() && device.isEmpty() ? resumeJob(trainingStage) : QString();
     const auto canResume = !resumeJobId.isEmpty();
     resume_->setVisible(canResume);
-    const bool canCreate = !installation.families(fullTraining).isEmpty();
+    const bool canCreate = !projectFamilies(installation).isEmpty();
     create_->setEnabled(canCreate);
+    backup_->setEnabled(!active && !project_.isEmpty());
+    restore_->setEnabled(!scheduler_.running());
     const auto setAvailable = [this, active](QPushButton *button, const QString &issue, bool hasInputs) {
         button->setEnabled(!active && !project_.isEmpty() && hasInputs && issue.isEmpty());
         button->setToolTip(issue);
     };
-    const auto slice = installation.issue("slice");
-    const auto asr = installation.issue("asr", {}, language);
-    const auto prepare = installation.issue("prepare", family);
+    const auto slice = installation.check("slice");
+    const auto asr = installation.check("asr", {}, language);
+    const auto prepare = installation.check("prepare", family);
     const bool hasRaw = project_.contains("raw") || project_.contains("raw_pending");
     const bool hasClips = project_.contains("clips");
     const bool hasAnnotation = project_.contains("annotation");
     const bool hasDataset = project_.contains("dataset");
     const bool hasWeights = project_.contains("gpt") && project_.contains("sovits");
+    checkData_->setEnabled(!active && labels_->rowCount() > 0);
     train_->setVisible(!hasWeights);
     preview_->setVisible(hasWeights);
     const bool sameEngine = project_.value("engine").toString().compare(launcher, Qt::CaseInsensitive) == 0;
-    const auto trainingIssue = hasDataset && !sameEngine
-        ? QStringLiteral("此项目的数据已在另一整合包中准备。可切回原整合包，或为当前整合包重新准备数据。") : training;
-    setAvailable(slice_, slice, hasRaw);
-    setAvailable(transcribe_, asr.isEmpty() ? device : asr, hasClips);
-    setAvailable(prepare_, prepare.isEmpty() ? device : prepare, hasClips);
-    setAvailable(train_, trainingIssue.isEmpty() ? device : trainingIssue, hasDataset && !hasWeights);
+    restoreTraining_->setVisible(project_.contains("archived_training") && !hasWeights && (!hasDataset || !sameEngine));
+    restoreTraining_->setEnabled(!active && !scheduler_.running() && !launcher.isEmpty());
+    const auto trainingIssue = hasDataset && !sameEngine ? CompatibilityCheck{
+        QStringLiteral("此项目的数据已在另一整合包中准备。可切回原整合包，或为当前整合包重新准备数据。"),
+        CompatibilityAction::SwitchPackage} : training;
+    setAvailable(slice_, slice.message, hasRaw);
+    setAvailable(transcribe_, asr.message.isEmpty() ? device : asr.message, hasClips);
+    setAvailable(prepare_, prepare.message.isEmpty() ? device : prepare.message, hasClips);
+    setAvailable(train_, trainingIssue.message.isEmpty() ? device : trainingIssue.message, hasDataset && !hasWeights);
     setAvailable(preview_, {}, hasWeights);
     gpu_->setToolTip(device.isEmpty() ? gpu_->currentText() : device);
-    QString issue;
+    CompatibilityCheck blocked;
     if (project_.isEmpty()) {
         if (!canCreate) {
-            issue = QStringLiteral("此整合包没有可完成全部训练阶段的模型家族。");
-            if (!installation.error.isEmpty() || installation.package().isEmpty())
-                issue += "\n" + installation.description();
+            const auto defaultFamily = adapterFamilies(installation.adapter).constFirst();
+            for (const auto &operation : fullTraining) {
+                blocked = installation.check(operation, defaultFamily);
+                if (!blocked.message.isEmpty())
+                    break;
+            }
         }
     } else if (!active && !hasWeights) {
         if (project_.contains("raw_pending") || (hasRaw && !hasClips))
-            issue = slice;
+            blocked = slice;
         else if (hasDataset)
-            issue = trainingIssue;
+            blocked = trainingIssue;
         else if (hasAnnotation)
-            issue = prepare;
-        else if (hasClips && !asr.isEmpty())
-            issue = asr + QStringLiteral("\n可以导入标注或手工校对。");
-        else if (!hasClips && !prepare.isEmpty())
-            issue = prepare;
-        if (!issue.isEmpty() && !family.isEmpty())
-            issue = QStringLiteral("项目家族 %1 · %2").arg(family, issue);
+            blocked = prepare;
+        else if (hasClips && !asr.message.isEmpty()) {
+            blocked = asr;
+            blocked.message += QStringLiteral("\n可以导入标注或手工校对。");
+        } else if (!prepare.message.isEmpty()) {
+            blocked = prepare;
+        }
+        if (!blocked.message.isEmpty() && !family.isEmpty())
+            blocked.message = QStringLiteral("项目家族 %1 · %2").arg(family, blocked.message);
     }
-    compatibilityStatus_->setText(issue);
-    compatibilityStatus_->setVisible(!issue.isEmpty());
-    compatibilityActions_->setVisible(!issue.isEmpty());
+    compatibilityStatus_->setText(blocked.message);
+    compatibilityStatus_->setVisible(!blocked.message.isEmpty());
+    compatibilityActions_->showAction(blocked.action);
     const auto advise = [this](QPushButton *action, const QString &message) {
         stage_->setText(message);
         if (action == suggested_)
@@ -1338,6 +1704,63 @@ void TrainingPanel::showState()
         advise(recordings_, QStringLiteral("导入整段录音或已切好的 WAV。"));
     }
     updateStageVisibility();
+}
+
+void TrainingPanel::refreshFailure(bool active)
+{
+    failureStatus_->hide();
+    failureLog_->hide();
+    failureClip_->hide();
+    failedLog_.clear();
+    failedClipId_.clear();
+    if (active || project_.isEmpty())
+        return;
+    QSqlQuery query;
+    query.prepare("SELECT id,operation,state,message,result,request FROM jobs WHERE operation<>'synthesize' "
+                  "AND json_valid(CAST(request AS TEXT)) AND json_extract(CAST(request AS TEXT),'$.id')=? "
+                  "AND state IN ('failed','succeeded','interrupted') ORDER BY rowid DESC LIMIT 1");
+    query.addBindValue(project_.value("id").toString());
+    if (!query.exec() || !query.next() || query.value(2).toString() == "succeeded")
+        return;
+
+    const auto operation = query.value(1).toString();
+    const auto failure = QJsonDocument::fromJson(query.value(4).toByteArray()).object().value("failure").toObject();
+    const auto phase = failure.value("phase").toString(operationLabel(operation));
+    const auto message = query.value(3).toString();
+    auto detail = message.isEmpty() ? phase : QStringLiteral("%1 · %2").arg(phase, message.section('\n', 0, 0));
+    const auto retry = failure.value("retry").toString();
+    if (retry == "prepare")
+        detail += QStringLiteral("\n请核对校对和录音后，从「准备数据」重新运行。");
+    failureStatus_->setText(detail);
+    const auto raw = failure.value("engine_detail").toString();
+    failureStatus_->setToolTip(raw.isEmpty() ? message : message + '\n' + raw);
+    failureStatus_->show();
+
+    const auto job = query.value(0).toString();
+    if (!QUuid(job).isNull()) {
+        const auto log = failure.value("log_file").toString();
+        const auto path = root_ + "/jobs/" + job + '/' + (log == "result.log" ? log : QStringLiteral("error.log"));
+        if (QFileInfo(path).isFile()) {
+            failedLog_ = path;
+            failureLog_->show();
+        }
+    }
+    const auto clip = failure.value("clip_name").toString();
+    if (clip.isEmpty() || QFileInfo(clip).fileName() != clip)
+        return;
+    const auto request = QJsonDocument::fromJson(query.value(5).toByteArray()).object();
+    auto id = request.value("clip_ids").toObject().value(clip).toString();
+    if (id.isEmpty()) {
+        const auto anchor = request.value("id").toString() + '/' + clip.toCaseFolded();
+        id = QString::fromLatin1(QCryptographicHash::hash(anchor.toUtf8(), QCryptographicHash::Sha256).toHex());
+    }
+    for (int row = 0; row < labels_->rowCount(); ++row) {
+        if (labels_->item(row, 0)->data(Qt::UserRole + 1).toString() == id) {
+            failedClipId_ = id;
+            failureClip_->show();
+            return;
+        }
+    }
 }
 
 void TrainingPanel::refreshEngineSelection()

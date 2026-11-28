@@ -1,1 +1,8 @@
-IDI_APP_ICON ICON "app-icon.ico"
+#include "app-icon-resource.h"
+
+EZ_APP_ICON_RESOURCE_ID ICON "app-icon.ico"
+
+STRINGTABLE
+BEGIN
+    EZ_APP_DISPLAY_NAME_RESOURCE_ID "EZ-GPT-SoVITS"
+END

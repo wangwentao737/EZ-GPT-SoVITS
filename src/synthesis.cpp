@@ -23,6 +23,7 @@
 #include <QLineEdit>
 #include <QMap>
 #include <QMediaPlayer>
+#include <QMenu>
 #include <QMessageBox>
 #include <QPlainTextEdit>
 #include <QPromise>
@@ -37,14 +38,14 @@
 #include <QTemporaryFile>
 #include <QUuid>
 #include <QtConcurrentRun>
+#include <memory>
 #include <stdexcept>
 #include <utility>
 
 namespace ez {
 namespace {
 
-const QStringList languages{QStringLiteral("中文"), QStringLiteral("英文"), QStringLiteral("日文"),
-    QStringLiteral("粤语"), QStringLiteral("韩文"), QStringLiteral("多语种混合")};
+const auto languages = synthesisLanguages();
 const QStringList splits{QStringLiteral("不切"), QStringLiteral("凑四句一切"), QStringLiteral("凑50字一切"),
     QStringLiteral("按中文句号。切"), QStringLiteral("按英文句号.切"), QStringLiteral("按标点符号切")};
 constexpr auto defaultSplit = 1;
@@ -75,7 +76,18 @@ void execute(QSqlQuery &query)
         throw std::runtime_error(query.lastError().text().toStdString());
 }
 
-QString storeFile(const QString &path, const QString &directory)
+struct PendingVoiceFiles {
+    QStringList paths;
+
+    ~PendingVoiceFiles()
+    {
+        for (const auto &path : paths)
+            QFile::remove(path);
+    }
+};
+
+QString storeFile(const QString &path, const QString &directory, QPromise<QJsonObject> &promise,
+                  PendingVoiceFiles &pending)
 {
     QFile source(checkedPath(path));
     if (!source.open(QIODevice::ReadOnly) || source.size() <= 0)
@@ -89,6 +101,8 @@ QString storeFile(const QString &path, const QString &directory)
         throw std::runtime_error(temporary.errorString().toStdString());
     QCryptographicHash digest(QCryptographicHash::Sha256);
     for (;;) {
+        if (promise.isCanceled())
+            return {};
         const auto block = source.read(1024 * 1024);
         if (source.error() != QFileDevice::NoError)
             throw std::runtime_error(source.errorString().toStdString());
@@ -100,13 +114,50 @@ QString storeFile(const QString &path, const QString &directory)
     }
     const auto target = checkedPath(parent + "/" + QString::fromLatin1(digest.result().toHex())
         + "." + QFileInfo(path).suffix().toLower());
-    if (!QFileInfo::exists(target)) {
-        if (!temporary.flush() || !temporary.rename(target))
+    if (!temporary.flush())
+        throw std::runtime_error(temporary.errorString().toStdString());
+    const QFileInfo existing(target);
+    if (existing.exists()) {
+        if (!existing.isFile() || existing.size() != temporary.size())
+            throw std::runtime_error(QStringLiteral("素材库中已有同名条目，无法保存文件：%1")
+                .arg(QDir::toNativeSeparators(target)).toStdString());
+    } else {
+        if (!temporary.rename(target))
             throw std::runtime_error(temporary.errorString().toStdString());
         temporary.setAutoRemove(false);
+        pending.paths.append(target);
     }
     return target;
 }
+
+void validateVoiceFile(const QString &path, const QStringList &extensions, const QString &label)
+{
+    if (path.isEmpty() || !extensions.contains(QFileInfo(path).suffix().toLower()))
+        throw std::runtime_error(QStringLiteral("请选择有效的%1（%2）。").arg(label, extensions.join(" / ")).toStdString());
+    QFile file(checkedPath(path));
+    if (!QFileInfo(file).isFile() || !file.open(QIODevice::ReadOnly) || file.size() <= 0)
+        throw std::runtime_error(QStringLiteral("无法读取%1：%2").arg(label, QDir::toNativeSeparators(path)).toStdString());
+    if (QFileInfo(file).suffix().compare("wav", Qt::CaseInsensitive) == 0) {
+        const auto header = file.read(12);
+        if (header.mid(8) != "WAVE" || (header.left(4) != "RIFF" && header.left(4) != "RF64"
+            && header.left(4) != "RIFX" && header.left(4) != "BW64"))
+            throw std::runtime_error(QStringLiteral("参考音频的 WAV 文件头无效，请重新选择。").toStdString());
+    }
+}
+
+class VoiceImportDialog final : public QDialog {
+public:
+    using QDialog::QDialog;
+    std::function<void()> cancelImport;
+
+    void reject() override
+    {
+        if (cancelImport)
+            cancelImport();
+        else
+            QDialog::reject();
+    }
+};
 
 QLineEdit *fileRow(QFormLayout *form, const QString &title, const QString &filter,
                    const QString &initial, QWidget *parent)
@@ -137,20 +188,36 @@ SynthesisPanel::SynthesisPanel(QString root, TaskScheduler &scheduler, std::func
     execute(query);
 
     auto *layout = new QVBoxLayout(this);
-    ui::pageHeader(layout, this, QStringLiteral("语音合成"));
-    auto *selectors = new QHBoxLayout;
-    family_ = new QComboBox(this);
+    auto *header = ui::pageHeader(layout, this, QStringLiteral("语音合成"));
+    auto *import = new QPushButton(QStringLiteral("导入声音"), this);
+    header->addWidget(import);
+    auto *voiceCard = new QWidget(this);
+    voiceCard->setObjectName("toolbar");
+    auto *selectors = new QGridLayout(voiceCard);
+    selectors->setContentsMargins(14, 10, 14, 12);
+    selectors->setHorizontalSpacing(12);
+    selectors->setVerticalSpacing(5);
+    const auto voiceField = [selectors, voiceCard](int column, const QString &title, QWidget *control) {
+        auto *label = new QLabel(title, voiceCard);
+        label->setObjectName("fieldLabel");
+        label->setBuddy(control);
+        selectors->addWidget(label, 0, column);
+        selectors->addWidget(control, 1, column);
+    };
+    family_ = new QComboBox(voiceCard);
     family_->setPlaceholderText(QStringLiteral("无可选家族"));
     family_->setAccessibleName(QStringLiteral("合成模型家族"));
-    selectors->addWidget(new QLabel(QStringLiteral("模型家族"), this));
-    selectors->addWidget(family_);
-    voices_ = new QComboBox(this);
+    voiceField(0, QStringLiteral("模型家族"), family_);
+    voices_ = new QComboBox(voiceCard);
     voices_->setPlaceholderText(QStringLiteral("先导入一个声音"));
     voices_->setAccessibleName(QStringLiteral("声音预设"));
     ui::fitComboBox(voices_, 12);
-    language_ = new QComboBox(this);
+    voiceField(1, QStringLiteral("声音预设"), voices_);
+    selectors->setColumnStretch(1, 1);
+    language_ = new QComboBox(voiceCard);
     language_->addItems(languages);
     language_->setAccessibleName(QStringLiteral("台词语言"));
+    voiceField(2, QStringLiteral("台词语言"), language_);
     connect(voices_, &QComboBox::currentIndexChanged, this, [this] {
         rememberedVoice_ = voices_->currentData().toString();
         applyVoiceDefaults();
@@ -161,41 +228,41 @@ SynthesisPanel::SynthesisPanel(QString root, TaskScheduler &scheduler, std::func
         rememberedVoice_.clear();
         refreshEngineSelection();
     });
-    auto *import = new QPushButton(QStringLiteral("导入声音"), this);
-    auto *voiceLabel = new QLabel(QStringLiteral("声音"), this);
-    voiceLabel->setObjectName("fieldLabel");
-    selectors->addWidget(voiceLabel);
-    selectors->addWidget(voices_, 1);
-    auto *languageLabel = new QLabel(QStringLiteral("台词语言"), this);
-    languageLabel->setObjectName("fieldLabel");
-    selectors->addWidget(languageLabel);
-    selectors->addWidget(language_);
-    selectors->addWidget(import);
-    layout->addLayout(selectors);
+    layout->addWidget(voiceCard);
+    auto *compatibility = new QHBoxLayout;
     compatibilityStatus_ = ui::hint({}, this);
-    layout->addWidget(compatibilityStatus_);
-    compatibilityActions_ = ui::engineCompatibilityActions(this, [this] { emit engineDetailsRequested(); },
-        [this] { emit engineRecheckRequested(); }, [this] { emit engineSwitchRequested(); });
-    layout->addWidget(compatibilityActions_);
+    compatibility->addWidget(compatibilityStatus_, 1);
+    compatibilityActions_ = new ui::EngineCompatibilityActions(this, [this] { emit engineDetailsRequested(); },
+        [this] { emit engineRecheckRequested(); }, [this] { emit engineSwitchRequested(); },
+        [this] { emit engineAdaptationRequested(); });
+    compatibility->addWidget(compatibilityActions_, 0, Qt::AlignVCenter);
+    layout->addLayout(compatibility);
 
+    auto *editorTools = new QHBoxLayout;
+    editorTools->addWidget(ui::sectionTitle(QStringLiteral("台词"), this), 1);
+    auto *script = new QPushButton(QStringLiteral("台词表"), this);
+    script->setObjectName("quiet");
+    script->setProperty("menuButton", true);
+    auto *scriptMenu = new QMenu(script);
+    auto *openScript = scriptMenu->addAction(QStringLiteral("打开台词表"));
+    auto *toScript = scriptMenu->addAction(QStringLiteral("文本转为台词表"));
+    script->setMenu(scriptMenu);
+    editorTools->addWidget(script);
+    advanced_ = new QPushButton(QStringLiteral("高级参数"), this);
+    advanced_->setObjectName("quiet");
+    advanced_->setCheckable(true);
+    editorTools->addWidget(advanced_);
+    layout->addLayout(editorTools);
     text_ = new QPlainTextEdit(this);
     text_->setObjectName("scriptEditor");
     text_->setAccessibleName(QStringLiteral("合成台词"));
     text_->setPlaceholderText(QStringLiteral("输入要合成的台词…"));
     layout->addWidget(text_, 1);
-    auto *parameters = new QHBoxLayout;
     batch_ = new QCheckBox(QStringLiteral("按行生成"), this);
     batch_->setToolTip(QStringLiteral("为每一行台词生成一条音频。"));
-    parameters->addWidget(batch_);
     auto *lineCount = ui::hint({}, this);
     lineCount->setObjectName("batchLineCount");
     lineCount->setWordWrap(false);
-    parameters->addWidget(lineCount);
-    advanced_ = new QPushButton(QStringLiteral("高级参数"), this);
-    advanced_->setCheckable(true);
-    parameters->addStretch(1);
-    parameters->addWidget(advanced_);
-    layout->addLayout(parameters);
     auto *advancedPanel = new QWidget(this);
     advancedPanel->setObjectName("card");
     auto *advancedLayout = new QGridLayout(advancedPanel);
@@ -246,7 +313,7 @@ SynthesisPanel::SynthesisPanel(QString root, TaskScheduler &scheduler, std::func
     saveDefaults_->setToolTip(QStringLiteral("保存当前台词语言、切句、语速、种子与采样参数。"));
     advancedLayout->addWidget(saveDefaults_, 2, 0, 1, 6, Qt::AlignRight);
     connect(saveDefaults_, &QPushButton::clicked, this, &SynthesisPanel::saveVoiceDefaults);
-    layout->addWidget(advancedPanel);
+    layout->insertWidget(layout->indexOf(text_), advancedPanel);
     advancedPanel->hide();
     connect(advanced_, &QPushButton::toggled, advancedPanel, &QWidget::setVisible);
     connect(advanced_, &QPushButton::toggled, this, [this](bool open) {
@@ -267,10 +334,9 @@ SynthesisPanel::SynthesisPanel(QString root, TaskScheduler &scheduler, std::func
     export_->setEnabled(false);
     folder_->setEnabled(false);
     actions->addWidget(generate_);
-    auto *script = new QPushButton(QStringLiteral("台词表"), this);
-    auto *toScript = new QPushButton(QStringLiteral("文本转为台词表"), this);
-    actions->addWidget(script);
-    actions->addWidget(toScript);
+    actions->addSpacing(6);
+    actions->addWidget(batch_);
+    actions->addWidget(lineCount);
     const auto showScript = [this](const QStringList &lines) {
         try {
             editScriptLines(this, scheduler_, launcher_(), voices_->currentData().toString(), lines,
@@ -279,12 +345,17 @@ SynthesisPanel::SynthesisPanel(QString root, TaskScheduler &scheduler, std::func
             status_->setText(QString::fromUtf8(error.what()));
         }
     };
-    connect(script, &QPushButton::clicked, this, [showScript] { showScript({}); });
-    connect(toScript, &QPushButton::clicked, this, [this, showScript] { showScript(synthesisLines(text_->toPlainText())); });
+    connect(openScript, &QAction::triggered, this, [showScript] { showScript({}); });
+    connect(toScript, &QAction::triggered, this, [this, showScript] { showScript(synthesisLines(text_->toPlainText())); });
     actions->addStretch(1);
-    actions->addWidget(play_);
-    actions->addWidget(export_);
-    actions->addWidget(folder_);
+    outputActions_ = new QWidget(this);
+    auto *output = new QHBoxLayout(outputActions_);
+    output->setContentsMargins(0, 0, 0, 0);
+    output->addWidget(play_);
+    output->addWidget(export_);
+    output->addWidget(folder_);
+    outputActions_->hide();
+    actions->addWidget(outputActions_);
     layout->addLayout(actions);
 
     auto *batchControls = new QHBoxLayout;
@@ -305,6 +376,7 @@ SynthesisPanel::SynthesisPanel(QString root, TaskScheduler &scheduler, std::func
     player_->setAudioOutput(new QAudioOutput(player_));
     connect(import, &QPushButton::clicked, this, [this] { importVoice(); });
     connect(generate_, &QPushButton::clicked, this, &SynthesisPanel::generate);
+    connect(language_, &QComboBox::currentTextChanged, this, &SynthesisPanel::refreshVoiceCompatibility);
     connect(&scheduler_.compatibility(), &CompatibilityRegistry::changed, this, &SynthesisPanel::refreshEngineSelection);
     connect(&scheduler_, &TaskScheduler::completed, this, &SynthesisPanel::receiveAudio);
     connect(&scheduler_, &TaskScheduler::changed, this, &SynthesisPanel::refreshSubmission);
@@ -368,25 +440,6 @@ SynthesisPanel::SynthesisPanel(QString root, TaskScheduler &scheduler, std::func
         if (!exporter_.isCanceled())
             status_->setText(exporter_.result());
     });
-    connect(&importer_, &QFutureWatcher<QJsonObject>::finished, this, [this] {
-        importing_ = false;
-        try {
-            auto result = importer_.result();
-            if (result.contains("error"))
-                throw std::runtime_error(result.value("error").toString().toStdString());
-            const auto id = QUuid::createUuid().toString(QUuid::WithoutBraces);
-            QSqlQuery query;
-            query.prepare("INSERT INTO voices(id,name,settings) VALUES(?,?,?)");
-            query.addBindValue(id);
-            query.addBindValue(result.value("name").toString());
-            query.addBindValue(QJsonDocument(storedWorkspacePaths(result)).toJson(QJsonDocument::Compact));
-            execute(query);
-            refreshVoices(id);
-            status_->setText(QStringLiteral("声音已保存。"));
-        } catch (const std::exception &error) {
-            status_->setText(QString::fromUtf8(error.what()));
-        }
-    });
     refreshVoices();
 }
 
@@ -403,6 +456,7 @@ void SynthesisPanel::playAudio(const QString &path)
     if (!QFileInfo(audio_).isFile())
         throw std::runtime_error(QStringLiteral("历史音频文件已移动或删除").toStdString());
     player_->setSource(QUrl::fromLocalFile(audio_));
+    outputActions_->show();
     play_->setEnabled(true);
     play_->setToolTip({});
     export_->setEnabled(!exporter_.isRunning());
@@ -518,19 +572,31 @@ void SynthesisPanel::showEvent(QShowEvent *event)
 void SynthesisPanel::refreshVoiceCompatibility()
 {
     const auto installation = scheduler_.compatibility().inspect(launcher_());
-    const auto combined = voices_->currentData(voiceSettingsRole).toJsonObject();
+    auto combined = voices_->currentData(voiceSettingsRole).toJsonObject();
+    auto action = CompatibilityAction::None;
+    QString verified;
     voiceIssue_.clear();
     if (!combined.isEmpty()) {
+        const auto language = language_->currentText();
+        const auto family = combined.value("family").toString();
+        combined["language"] = language;
         voiceIssue_ = scheduler_.voiceIssue(installation, combined);
+        const auto check = installation.check("synthesize", family, language);
+        if (!voiceIssue_.isEmpty())
+            action = check.action == CompatibilityAction::None ? CompatibilityAction::Recheck : check.action;
+        else if (installation.locallyVerified("synthesize", family, language))
+            verified = QStringLiteral("本机已验证 · %1 · %2").arg(family, language);
     } else if (family_->currentIndex() < 0) {
         const auto family = rememberedFamily_.isEmpty() ? adapterFamilies().constFirst() : rememberedFamily_;
-        voiceIssue_ = installation.issue("synthesize", family);
-        if (!rememberedVoice_.isEmpty())
-            voiceIssue_ = QStringLiteral("所选声音属于 %1。%2\n可切回支持该家族的整合包。").arg(family, voiceIssue_);
+        const auto check = installation.check("synthesize", family, language_->currentText());
+        voiceIssue_ = check.message;
+        action = check.action;
+        if (!rememberedVoice_.isEmpty() && !voiceIssue_.isEmpty())
+            voiceIssue_ = QStringLiteral("所选声音属于 %1。%2").arg(family, voiceIssue_);
     }
-    compatibilityStatus_->setText(voiceIssue_);
-    compatibilityStatus_->setVisible(!voiceIssue_.isEmpty());
-    compatibilityActions_->setVisible(!voiceIssue_.isEmpty());
+    compatibilityStatus_->setText(voiceIssue_.isEmpty() ? verified : voiceIssue_);
+    compatibilityStatus_->setVisible(!compatibilityStatus_->text().isEmpty());
+    compatibilityActions_->showAction(action);
     updateGenerateButton();
 }
 
@@ -593,12 +659,16 @@ void SynthesisPanel::importVoice(QJsonObject defaults)
         status_->setText(QStringLiteral("正在导入声音，请稍候"));
         return;
     }
-    QDialog dialog(this);
+    VoiceImportDialog dialog(this);
     const bool fromTraining = defaults.contains("id");
     const auto launcher = launcher_();
     dialog.setWindowTitle(fromTraining ? QStringLiteral("保存训练声音") : QStringLiteral("导入声音"));
     dialog.resize(650, 430);
-    auto *form = new QFormLayout(&dialog);
+    auto *layout = new QVBoxLayout(&dialog);
+    auto *fields = new QWidget(&dialog);
+    auto *form = new QFormLayout(fields);
+    form->setContentsMargins(0, 0, 0, 0);
+    layout->addWidget(fields);
     form->addRow(ui::hint(fromTraining
         ? QStringLiteral("核对声音名称和参考片段后保存。")
         : QStringLiteral("选择配套权重，再添加参考录音和对应原文。"), &dialog));
@@ -661,55 +731,130 @@ void SynthesisPanel::importVoice(QJsonObject defaults)
     target->setCurrentText(supportedLanguage(defaults.value("default_language")
         .toString(defaults.value("prompt_language").toString())));
     form->addRow(QStringLiteral("默认台词语言"), target);
+    auto *feedback = ui::hint({}, &dialog);
+    feedback->hide();
+    layout->addWidget(feedback);
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
-    buttons->button(QDialogButtonBox::Ok)->setText(QStringLiteral("保存声音"));
-    buttons->button(QDialogButtonBox::Ok)->setEnabled(family->currentIndex() >= 0);
-    connect(family, &QComboBox::currentIndexChanged, &dialog, [family, buttons] {
-        buttons->button(QDialogButtonBox::Ok)->setEnabled(family->currentIndex() >= 0);
-    });
-    buttons->button(QDialogButtonBox::Cancel)->setText(QStringLiteral("取消"));
-    connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    auto *save = buttons->button(QDialogButtonBox::Ok);
+    auto *cancel = buttons->button(QDialogButtonBox::Cancel);
+    save->setText(QStringLiteral("保存声音"));
+    cancel->setText(QStringLiteral("取消"));
     connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
-    form->addRow(buttons);
-    if (dialog.exec() != QDialog::Accepted)
-        return;
+    layout->addWidget(buttons);
 
-    QJsonObject values{{"name", name->text().trimmed()}, {"family", family->currentText()},
-        {"gpt", gpt->text()}, {"sovits", sovits->text()}, {"reference", ref->text()},
-        {"prompt", prompt->toPlainText().trimmed()}, {"prompt_language", lang->currentText()},
-        {"default_language", target->currentText()}};
-    if (defaults.contains("id") && values.value("family") == defaults.value("family")
-        && values.value("gpt") == defaults.value("gpt")
-        && values.value("sovits") == defaults.value("sovits")) {
-        values["project_id"] = defaults.value("id");
-    }
-    if (values.value("name").toString().isEmpty() || values.value("prompt").toString().isEmpty()
-        || !gpt->text().endsWith(".ckpt", Qt::CaseInsensitive) || !sovits->text().endsWith(".pth", Qt::CaseInsensitive)
-        || ref->text().isEmpty()) {
-        status_->setText(QStringLiteral("请填写名称及参考文本，并选择两份对应权重和参考音频"));
-        return;
-    }
-    status_->setText(QStringLiteral("正在复制和校验声音文件…"));
-    importing_ = true;
-    const auto root = root_;
-    importer_.setFuture(QtConcurrent::run([root, values]() mutable {
-        try {
-            qint64 bytes = 0;
-            for (const auto &key : {"gpt", "sovits", "reference"})
-                bytes += QFileInfo(checkedPath(values.value(key).toString())).size();
-            if (QStorageInfo(root).bytesAvailable() < bytes)
-                throw std::runtime_error(QStringLiteral("素材库磁盘空间不足").toStdString());
-            for (const auto &key : {"gpt", "sovits", "reference"})
-                values[QString::fromLatin1(key) + "_name"] = QFileInfo(values.value(key).toString()).fileName();
-            const auto models = root + "/assets/models/" + values.value("family").toString();
-            values["gpt"] = storeFile(values.value("gpt").toString(), models + "/GPT");
-            values["sovits"] = storeFile(values.value("sovits").toString(), models + "/SoVITS");
-            values["reference"] = storeFile(values.value("reference").toString(), root + "/assets/audio");
-            return values;
-        } catch (const std::exception &error) {
-            return QJsonObject{{"error", QString::fromUtf8(error.what())}};
+    const auto showFeedback = [feedback](const QString &message) {
+        feedback->setText(message);
+        feedback->show();
+    };
+    bool cancelRequested = false;
+    std::shared_ptr<PendingVoiceFiles> pending;
+    connect(&importer_, &QFutureWatcher<QJsonObject>::finished, &dialog, [&, this] {
+        importing_ = false;
+        dialog.cancelImport = {};
+        if (cancelRequested || importer_.isCanceled()) {
+            pending.reset();
+            dialog.reject();
+            return;
         }
-    }));
+        const auto id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        try {
+            const auto result = importer_.result();
+            if (result.contains("error"))
+                throw std::runtime_error(result.value("error").toString().toStdString());
+            QSqlQuery query;
+            query.prepare("INSERT INTO voices(id,name,settings) VALUES(?,?,?)");
+            query.addBindValue(id);
+            query.addBindValue(result.value("name").toString());
+            query.addBindValue(QJsonDocument(storedWorkspacePaths(result)).toJson(QJsonDocument::Compact));
+            execute(query);
+        } catch (const std::exception &error) {
+            pending.reset();
+            fields->setEnabled(true);
+            save->setEnabled(true);
+            cancel->setEnabled(true);
+            showFeedback(QStringLiteral("保存失败 · %1").arg(QString::fromUtf8(error.what())));
+            return;
+        }
+        pending->paths.clear();
+        pending.reset();
+        dialog.accept();
+        try {
+            refreshVoices(id);
+            status_->setText(QStringLiteral("声音已保存。"));
+        } catch (const std::exception &error) {
+            status_->setText(QStringLiteral("声音已保存，列表刷新失败 · %1").arg(QString::fromUtf8(error.what())));
+        }
+    });
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, [&, this] {
+        if (importing_)
+            return;
+        QJsonObject values{{"name", name->text().trimmed()}, {"family", family->currentText()},
+            {"gpt", gpt->text().trimmed()}, {"sovits", sovits->text().trimmed()}, {"reference", ref->text().trimmed()},
+            {"prompt", prompt->toPlainText().trimmed()}, {"prompt_language", lang->currentText()},
+            {"default_language", target->currentText()}};
+        QWidget *invalid = name;
+        try {
+            if (values.value("name").toString().isEmpty())
+                throw std::runtime_error(QStringLiteral("请填写声音名称。").toStdString());
+            invalid = family;
+            if (!adapterFamilies().contains(family->currentText()))
+                throw std::runtime_error(QStringLiteral("请选择模型家族。").toStdString());
+            invalid = gpt;
+            validateVoiceFile(values.value("gpt").toString(), {"ckpt"}, QStringLiteral("GPT 权重"));
+            invalid = sovits;
+            validateVoiceFile(values.value("sovits").toString(), {"pth"}, QStringLiteral("SoVITS 权重"));
+            invalid = ref;
+            validateVoiceFile(values.value("reference").toString(), {"wav", "flac", "mp3"}, QStringLiteral("参考音频"));
+            invalid = prompt;
+            if (values.value("prompt").toString().isEmpty())
+                throw std::runtime_error(QStringLiteral("请填写参考音频中实际说出的文字。").toStdString());
+        } catch (const std::exception &error) {
+            showFeedback(QString::fromUtf8(error.what()));
+            invalid->setFocus();
+            return;
+        }
+        if (fromTraining && values.value("family") == defaults.value("family")
+            && values.value("gpt") == defaults.value("gpt") && values.value("sovits") == defaults.value("sovits"))
+            values["project_id"] = defaults.value("id");
+
+        referencePlayer->stop();
+        fields->setEnabled(false);
+        save->setEnabled(false);
+        showFeedback(QStringLiteral("正在复制和校验声音文件…"));
+        importing_ = true;
+        pending = std::make_shared<PendingVoiceFiles>();
+        dialog.cancelImport = [&, this] {
+            cancelRequested = true;
+            cancel->setEnabled(false);
+            showFeedback(QStringLiteral("正在取消保存…"));
+            importer_.cancel();
+        };
+        importer_.setFuture(QtConcurrent::run([root = root_, values, pending](QPromise<QJsonObject> &promise) mutable {
+            const auto files = std::move(pending);
+            try {
+                qint64 bytes = 0;
+                for (const auto &key : {"gpt", "sovits", "reference"})
+                    bytes += QFileInfo(checkedPath(values.value(key).toString())).size();
+                const auto available = QStorageInfo(root).bytesAvailable();
+                if (available >= 0 && available < bytes)
+                    throw std::runtime_error(QStringLiteral("素材库磁盘空间不足").toStdString());
+                for (const auto &key : {"gpt", "sovits", "reference"})
+                    values[QString::fromLatin1(key) + "_name"] = QFileInfo(values.value(key).toString()).fileName();
+                const auto models = root + "/assets/models/" + values.value("family").toString();
+                values["gpt"] = storeFile(values.value("gpt").toString(), models + "/GPT", promise, *files);
+                if (promise.isCanceled())
+                    return;
+                values["sovits"] = storeFile(values.value("sovits").toString(), models + "/SoVITS", promise, *files);
+                if (promise.isCanceled())
+                    return;
+                values["reference"] = storeFile(values.value("reference").toString(), root + "/assets/audio", promise, *files);
+                promise.addResult(values);
+            } catch (const std::exception &error) {
+                promise.addResult(QJsonObject{{"error", QString::fromUtf8(error.what())}});
+            }
+        }));
+    });
+    dialog.exec();
 }
 
 void SynthesisPanel::generate()
@@ -766,6 +911,7 @@ void SynthesisPanel::resetAudio()
     play_->setToolTip({});
     export_->setEnabled(false);
     folder_->setEnabled(false);
+    outputActions_->hide();
     status_->setToolTip({});
 }
 
@@ -841,6 +987,7 @@ void SynthesisPanel::receiveAudio(const QString &id, const QJsonObject &result)
             .arg(request.value("batch_index").toInt()) : QString());
         export_->setEnabled(!exporter_.isRunning());
         folder_->setEnabled(true);
+        outputActions_->show();
         if (!batch)
             status_->setText(QStringLiteral("语音已生成 · %1 秒").arg(result.value("duration").toDouble(), 0, 'f', 2));
     }

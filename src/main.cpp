@@ -1,6 +1,9 @@
 #include "diagnostics.h"
+#include "app-icon-resource.h"
+#include "compatverification.h"
 #include "engine.h"
 #include "jobs.h"
+#include "installuse.h"
 #include "library.h"
 #include "resources.h"
 #include "settings.h"
@@ -11,8 +14,13 @@
 
 #include <windows.h>
 #include <dwmapi.h>
+#include <propkey.h>
+#include <propsys.h>
+#include <propvarutil.h>
+#include <shellapi.h>
 
 #include <QApplication>
+#include <QCheckBox>
 #include <QClipboard>
 #include <QCloseEvent>
 #include <QComboBox>
@@ -23,6 +31,7 @@
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QDir>
+#include <QEventLoop>
 #include <QFileDialog>
 #include <QFormLayout>
 #include <QFutureWatcher>
@@ -35,13 +44,18 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
+#include <QLocalServer>
+#include <QLocalSocket>
 #include <QLockFile>
 #include <QMenu>
 #include <QMessageBox>
 #include <QPlainTextEdit>
+#include <QPointer>
 #include <QProcess>
+#include <QProgressDialog>
 #include <QPushButton>
 #include <QRegularExpression>
+#include <QScopeGuard>
 #include <QScrollArea>
 #include <QScrollBar>
 #include <QSignalBlocker>
@@ -52,6 +66,8 @@
 #include <QTableWidget>
 #include <QTabBar>
 #include <QTextStream>
+#include <QTimer>
+#include <QUuid>
 #include <QVBoxLayout>
 #include <QtConcurrentRun>
 #include <algorithm>
@@ -86,6 +102,49 @@ QString prepareDataRoot(const QString &requested)
     return path;
 }
 
+bool importPortableOnFirstLaunch(const QString &target)
+{
+    if (QFileInfo(target + "/library.sqlite").isFile())
+        return true;
+    QMessageBox setup(QMessageBox::Question, QStringLiteral("安装版工作台"),
+        QStringLiteral("可以创建空白工作台，也可以从便携版迁入现有数据。"), QMessageBox::Cancel);
+    auto *fresh = setup.addButton(QStringLiteral("创建空白工作台"), QMessageBox::AcceptRole);
+    auto *import = setup.addButton(QStringLiteral("从便携版迁入…"), QMessageBox::ActionRole);
+    setup.setDefaultButton(fresh);
+    setup.exec();
+    if (setup.clickedButton() != import)
+        return setup.clickedButton() == fresh;
+    const auto source = QFileDialog::getExistingDirectory(nullptr, QStringLiteral("选择便携版或其 data 目录"));
+    if (source.isEmpty())
+        return false;
+    QProgressDialog progress(QStringLiteral("正在复制便携版工作区…"), QStringLiteral("取消"), 0, 0);
+    progress.setMinimumDuration(0);
+    progress.setWindowModality(Qt::ApplicationModal);
+    std::atomic_bool cancel = false;
+    QFutureWatcher<QString> transfer;
+    QEventLoop wait;
+    QObject::connect(&progress, &QProgressDialog::canceled, &wait, [&] { cancel = true; });
+    QObject::connect(&transfer, &QFutureWatcherBase::finished, &wait, &QEventLoop::quit);
+    transfer.setFuture(QtConcurrent::run([&] {
+        try {
+            ez::copyPortableWorkspace(source, target, cancel);
+            return QString();
+        } catch (const std::exception &error) {
+            return failureMessage(error);
+        }
+    }));
+    if (!transfer.isFinished()) {
+        progress.show();
+        wait.exec();
+    }
+    const auto error = transfer.result();
+    if (cancel.load() && !error.isEmpty())
+        return false;
+    if (!error.isEmpty())
+        throw std::runtime_error(error.toStdString());
+    return true;
+}
+
 void initDatabase(const QString &root)
 {
     auto database = QSqlDatabase::addDatabase("QSQLITE");
@@ -100,6 +159,20 @@ void initDatabase(const QString &root)
     ez::initWorkspaceSettings();
 }
 
+QString saveEngineLauncher(const QString &launcher)
+{
+    const auto directory = ez::engineRoot(launcher);
+    const auto path = ez::checkedPath(launcher);
+    QSqlQuery query;
+    query.prepare("INSERT OR IGNORE INTO engines(name, launcher) VALUES (?, ?)");
+    query.addBindValue(QFileInfo(directory).fileName());
+    query.addBindValue(path);
+    query.exec();
+    checkQuery(query);
+    ez::setWorkspaceSetting("currentEngine", path);
+    return path;
+}
+
 void startProbeJob(QProcess &worker, const ez::EngineManager &engine, const ez::EngineInstallation &installation,
                    const QString &root, const QString &requestPath)
 {
@@ -110,11 +183,49 @@ void startProbeJob(QProcess &worker, const ez::EngineManager &engine, const ez::
     if (request.value("operation").toString().isEmpty())
         throw std::runtime_error("The test request must name an operation.");
     const auto issue = installation.issue(ez::compatibilityOperation(request), request.value("family").toString(),
-        request.value("asr_language").toString("zh"));
+        ez::compatibilityLanguage(request));
     if (!issue.isEmpty())
         throw std::runtime_error(issue.toStdString());
 
     ez::startJobProcess(worker, engine, root, root + "/probe-job", request);
+}
+
+void setWorkbenchTaskbarIdentity(QWidget &window)
+{
+    if (QApplication::platformName() != "windows")
+        return;
+
+    const auto initialized = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    if (FAILED(initialized) && initialized != RPC_E_CHANGED_MODE)
+        return;
+    const auto uninitialize = qScopeGuard([initialized] {
+        if (SUCCEEDED(initialized))
+            CoUninitialize();
+    });
+
+    IPropertyStore *store = nullptr;
+    const auto handle = reinterpret_cast<HWND>(window.winId());
+    if (FAILED(SHGetPropertyStoreForWindow(handle, IID_PPV_ARGS(&store))))
+        return;
+    const auto release = qScopeGuard([store] { store->Release(); });
+    const auto set = [store](const PROPERTYKEY &key, const QString &text) {
+        PROPVARIANT value;
+        if (FAILED(InitPropVariantFromString(reinterpret_cast<PCWSTR>(text.utf16()), &value)))
+            return false;
+        const auto result = store->SetValue(key, value);
+        PropVariantClear(&value);
+        return SUCCEEDED(result);
+    };
+
+    // Explorer uses these resources for the taskbar group and for shortcuts pinned from it.
+    const auto executable = QDir::toNativeSeparators(QCoreApplication::applicationFilePath());
+    if (set(PKEY_AppUserModel_RelaunchCommand, QLatin1Char('"') + executable + QLatin1Char('"'))
+        && set(PKEY_AppUserModel_RelaunchDisplayNameResource,
+            QStringLiteral("@%1,-%2").arg(executable).arg(EZ_APP_DISPLAY_NAME_RESOURCE_ID))
+        && set(PKEY_AppUserModel_RelaunchIconResource,
+            QStringLiteral("%1,-%2").arg(executable).arg(EZ_APP_ICON_RESOURCE_ID))) {
+        set(PKEY_AppUserModel_ID, QStringLiteral("EZ.GPTSoVITS.Workbench"));
+    }
 }
 
 struct InspectionResult {
@@ -126,11 +237,13 @@ struct InspectionResult {
 
 class Workspace final : public QWidget {
 public:
-    Workspace(const QString &root, const QString &defaultOutput) : root_(root), defaultOutput_(defaultOutput)
+    Workspace(const QString &root, const QString &defaultOutput, const ez::CompatibilityTestList &test)
+        : root_(root), defaultOutput_(defaultOutput), testWorkspace_(!test.package.isEmpty())
     {
-        setWindowTitle(QStringLiteral("GPT-SoVITS · 语音工作台"));
-        resize(1120, 740);
-        setMinimumSize(900, 600);
+        setWindowTitle(testWorkspace_ ? QStringLiteral("GPT-SoVITS · 适配测试工作台")
+                                     : QStringLiteral("GPT-SoVITS · 语音工作台"));
+        resize(1190, 760);
+        setMinimumSize(900, 620);
         setObjectName("workspace");
         ez::ui::applyTheme(workspaceTheme());
         auto *shell = new QHBoxLayout(this);
@@ -138,10 +251,10 @@ public:
         shell->setSpacing(0);
         auto *sidebar = new QWidget(this);
         sidebar->setObjectName("sidebar");
-        sidebar->setFixedWidth(170);
+        sidebar->setFixedWidth(180);
         auto *rail = new QVBoxLayout(sidebar);
-        rail->setContentsMargins(13, 21, 13, 16);
-        rail->setSpacing(12);
+        rail->setContentsMargins(14, 24, 14, 16);
+        rail->setSpacing(15);
         auto *brand = new QHBoxLayout;
         auto *mark = new QLabel(sidebar);
         mark->setObjectName("brandMark");
@@ -156,18 +269,19 @@ public:
         auto *navigation = new QListWidget(sidebar);
         navigation->setObjectName("navigation");
         navigation->setAccessibleName(QStringLiteral("页面导航"));
+        navigation->setIconSize(QSize(18, 18));
         rail->addWidget(navigation, 1);
         engineBadge_ = new QLabel(sidebar);
         engineBadge_->setObjectName("engineState");
         rail->addWidget(engineBadge_);
-        auto *version = new QLabel(QStringLiteral("Windows  ·  %1").arg(qApp->applicationVersion()), sidebar);
+        auto *version = new QLabel(QStringLiteral("版本 %1").arg(qApp->applicationVersion()), sidebar);
         version->setObjectName("version");
         rail->addWidget(version);
         shell->addWidget(sidebar);
 
         auto *content = new QWidget(this);
         auto *layout = new QVBoxLayout(content);
-        layout->setContentsMargins(22, 19, 22, 14);
+        layout->setContentsMargins(25, 21, 25, 15);
         layout->setSpacing(10);
         shell->addWidget(content, 1);
         auto *tabs = new QTabWidget(content);
@@ -179,70 +293,109 @@ public:
         ez::ui::pageHeader(homeLayout, home, QStringLiteral("工作台"));
 
         auto *paths = new QHBoxLayout;
-        paths->setSpacing(11);
-        const auto workflow = [home, paths](const QString &label, const QString &description) {
+        paths->setSpacing(12);
+        const auto workflow = [home, paths](const QString &title, const QString &label, const QString &description) {
             auto *card = new QWidget(home);
             card->setObjectName("card");
             auto *stack = new QVBoxLayout(card);
-            stack->setContentsMargins(13, 10, 13, 10);
-            auto *button = new QPushButton(label, card);
-            stack->addWidget(button, 0, Qt::AlignLeft);
+            stack->setContentsMargins(17, 15, 17, 15);
+            stack->setSpacing(7);
+            stack->addWidget(ez::ui::sectionTitle(title, card));
             stack->addWidget(ez::ui::hint(description, card));
+            auto *button = new QPushButton(label, card);
+            stack->addSpacing(4);
+            stack->addWidget(button, 0, Qt::AlignLeft);
             paths->addWidget(card, 1);
             return button;
         };
-        auto *existing = workflow(QStringLiteral("使用已有模型"), QStringLiteral("导入权重与参考音频，合成台词。"));
-        auto *newVoice = workflow(QStringLiteral("用录音训练声音"), QStringLiteral("切片、校对，再训练新声音。"));
+        auto *existing = workflow(QStringLiteral("语音合成"), QStringLiteral("使用已有模型"),
+            QStringLiteral("用已有权重和参考音频生成台词。"));
+        existing->setObjectName("primary");
+        auto *newVoice = workflow(QStringLiteral("声音训练"), QStringLiteral("用录音训练声音"),
+            QStringLiteral("把录音切片并校对，训练新的声音。"));
         homeLayout->addLayout(paths);
 
-        auto *engineTitle = new QLabel(QStringLiteral("引擎与资源"), home);
-        engineTitle->setObjectName("sectionTitle");
-        homeLayout->addWidget(engineTitle);
-        engineLocation_ = ez::ui::hint({}, home);
-        homeLayout->addWidget(engineLocation_);
-        auto *selector = new QHBoxLayout;
-        family_ = new QComboBox(this);
+        auto *engineCard = new QWidget(home);
+        engineCard->setObjectName("card");
+        auto *engineLayout = new QVBoxLayout(engineCard);
+        engineLayout->setContentsMargins(17, 13, 17, 14);
+        engineLayout->setSpacing(9);
+        auto *engineHeader = new QHBoxLayout;
+        engineHeader->addWidget(ez::ui::sectionTitle(QStringLiteral("引擎与资源"), engineCard), 1);
+        auto *tools = new QPushButton(QStringLiteral("诊断工具"), engineCard);
+        tools->setObjectName("quiet");
+        tools->setProperty("menuButton", true);
+        auto *diagnosticsMenu = new QMenu(tools);
+        digest_ = diagnosticsMenu->addAction(QStringLiteral("计算 SHA-256"));
+        auto *log = diagnosticsMenu->addAction(QStringLiteral("启动日志"));
+        auto *diagnostic = diagnosticsMenu->addAction(QStringLiteral("导出诊断"));
+        tools->setMenu(diagnosticsMenu);
+        engineHeader->addWidget(tools);
+        auto *configure = new QPushButton(QStringLiteral("引擎设置"), engineCard);
+        engineHeader->addWidget(configure);
+        engineLayout->addLayout(engineHeader);
+        engineLocation_ = ez::ui::hint({}, engineCard);
+        engineLayout->addWidget(engineLocation_);
+        adaptationActions_ = new QWidget(engineCard);
+        auto *adaptation = new QHBoxLayout(adaptationActions_);
+        adaptation->setContentsMargins(0, 0, 0, 0);
+        auto *checkLatest = new QPushButton(QStringLiteral("检查最新清单"), adaptationActions_);
+        auto *openWizard = new QPushButton(QStringLiteral("打开适配向导"), adaptationActions_);
+        auto *choosePack = new QPushButton(QStringLiteral("切换整合包"), adaptationActions_);
+        checkLatest->setObjectName("quiet");
+        choosePack->setObjectName("quiet");
+        for (auto *button : {openWizard, checkLatest, choosePack})
+            adaptation->addWidget(button);
+        adaptation->addStretch();
+        adaptationActions_->hide();
+        engineLayout->addWidget(adaptationActions_);
+        resourceControls_ = new QWidget(engineCard);
+        auto *selector = new QHBoxLayout(resourceControls_);
+        selector->setContentsMargins(0, 0, 0, 0);
+        family_ = new QComboBox(resourceControls_);
+        family_->setAccessibleName(QStringLiteral("资源检查模型家族"));
         family_->addItems(ez::adapterFamilies());
-        selector->addWidget(new QLabel(QStringLiteral("模型家族"), home));
+        auto *familyLabel = new QLabel(QStringLiteral("检查家族"), resourceControls_);
+        familyLabel->setObjectName("fieldLabel");
+        familyLabel->setBuddy(family_);
+        selector->addWidget(familyLabel);
         selector->addWidget(family_);
-        checkVoice_ = new QComboBox(home);
+        checkVoice_ = new QComboBox(resourceControls_);
+        checkVoice_->setAccessibleName(QStringLiteral("检查声音预设"));
         ez::ui::fitComboBox(checkVoice_, 12);
         selector->addWidget(checkVoice_, 1);
-        auto *configure = new QPushButton(QStringLiteral("引擎设置"), home);
-        selector->addWidget(configure);
-        homeLayout->addLayout(selector);
+        check_ = new QPushButton(QStringLiteral("检查资源"), resourceControls_);
+        selector->addWidget(check_);
+        start_ = new QPushButton(QStringLiteral("启动引擎"), resourceControls_);
+        selector->addWidget(start_);
+        engineLayout->addWidget(resourceControls_);
+        homeLayout->addWidget(engineCard);
 
-        auto *actions = new QHBoxLayout;
-        check_ = new QPushButton(QStringLiteral("检查资源"), this);
-        digest_ = new QPushButton(QStringLiteral("计算 SHA-256"), this);
-        cancelCheck_ = new QPushButton(QStringLiteral("取消检查"), this);
-        start_ = new QPushButton(QStringLiteral("启动引擎"), this);
-        start_->setObjectName("primary");
-        auto *log = new QPushButton(QStringLiteral("启动日志"), this);
-        auto *diagnostic = new QPushButton(QStringLiteral("导出诊断"), this);
-        actions->addWidget(start_);
-        actions->addWidget(check_);
-        actions->addWidget(digest_);
-        actions->addWidget(cancelCheck_);
-        actions->addWidget(log);
-        actions->addWidget(diagnostic);
-        actions->addStretch();
-        homeLayout->addLayout(actions);
-
-        auto *reportActions = new QHBoxLayout;
+        auto *resultBar = new QWidget(home);
+        auto *reportActions = new QHBoxLayout(resultBar);
+        reportActions->setContentsMargins(0, 0, 0, 0);
+        reportActions->addWidget(ez::ui::sectionTitle(QStringLiteral("检查结果"), resultBar), 1);
         failedCheck_ = new QComboBox(home);
-        failedCheck_->setPlaceholderText(QStringLiteral("没有待复查项"));
+        failedCheck_->setAccessibleName(QStringLiteral("需要复查的资源"));
+        ez::ui::fitComboBox(failedCheck_, 10);
         retryCheck_ = new QPushButton(QStringLiteral("复查所选项"), home);
         auto *copyReport = new QPushButton(QStringLiteral("复制报告"), home);
-        reportActions->addWidget(failedCheck_, 1);
+        copyReport->setObjectName("quiet");
+        cancelCheck_ = new QPushButton(QStringLiteral("取消检查"), home);
+        reportActions->addWidget(failedCheck_);
         reportActions->addWidget(retryCheck_);
+        reportActions->addWidget(cancelCheck_);
         reportActions->addWidget(copyReport);
-        homeLayout->addLayout(reportActions);
+        homeLayout->addWidget(resultBar);
 
-        report_ = new QPlainTextEdit(this);
-        report_->setPlaceholderText(QStringLiteral("点「检查资源」查看可用能力。补齐缺失文件后，可选择失败项单独复查。"));
+        report_ = new QPlainTextEdit(home);
+        report_->setAccessibleName(QStringLiteral("引擎与资源检查结果"));
         report_->setReadOnly(true);
         homeLayout->addWidget(report_, 1);
+        auto *homeFiller = new QWidget(home);
+        homeLayout->addWidget(homeFiller, 1);
+        resultBar->hide();
+        report_->hide();
         status_ = new QLabel(content);
         status_->hide();
         status_->setWordWrap(true);
@@ -256,7 +409,10 @@ public:
         layout->addWidget(status_);
 
         auto *settings = createSettings(tabs);
+        showEngineSettings_ = [tabs, settings] { tabs->setCurrentWidget(settings); };
         scheduler_ = new ez::TaskScheduler(root_, defaultOutput_, engine_, this);
+        if (testWorkspace_)
+            scheduler_->compatibility().beginTest(test);
         connect(scheduler_, &ez::TaskScheduler::activityChanged, activityLine, [this, activityLine] {
             const auto text = ez::jobActivityText(scheduler_->activity());
             activityLine->setText(text);
@@ -272,13 +428,15 @@ public:
                 tabs->setCurrentWidget(synthesis);
                 synthesis->importVoice(settings);
             }, tabs);
-        const auto switchPack = [tabs, settings] { tabs->setCurrentWidget(settings); };
+        const auto &switchPack = showEngineSettings_;
         connect(synthesis, &ez::SynthesisPanel::engineDetailsRequested, this, &Workspace::showEngineDetails);
         connect(training, &ez::TrainingPanel::engineDetailsRequested, this, &Workspace::showEngineDetails);
         connect(synthesis, &ez::SynthesisPanel::engineRecheckRequested, this, &Workspace::recheckEngine);
         connect(training, &ez::TrainingPanel::engineRecheckRequested, this, &Workspace::recheckEngine);
         connect(synthesis, &ez::SynthesisPanel::engineSwitchRequested, tabs, switchPack);
         connect(training, &ez::TrainingPanel::engineSwitchRequested, tabs, switchPack);
+        connect(synthesis, &ez::SynthesisPanel::engineAdaptationRequested, this, &Workspace::openCompatibilityWizard);
+        connect(training, &ez::TrainingPanel::engineAdaptationRequested, this, &Workspace::openCompatibilityWizard);
         const auto refreshDevices = [this, training] {
             training->setDeviceNames(engine_.trainingDevices(currentLauncher()));
         };
@@ -292,12 +450,27 @@ public:
         connect(profiles_, &QComboBox::currentIndexChanged, this, [this] { refreshSelection_(); });
         connect(&scheduler_->compatibility(), &ez::CompatibilityRegistry::changed, this, [this] { resetReport(); });
         connect(&scheduler_->compatibility(), &ez::CompatibilityRegistry::updateFinished, this, &Workspace::showStatus);
+        connect(&scheduler_->compatibility(), &ez::CompatibilityRegistry::onlineCheckSucceeded, this, [this] {
+            try {
+                ez::setWorkspaceSetting("compatibilityLastCheck", QDateTime::currentDateTimeUtc().toString(Qt::ISODate));
+            } catch (const std::exception &error) {
+                showStatus(failureMessage(error));
+            }
+        });
+        connect(&adaptationServer_, &QLocalServer::newConnection, this, &Workspace::receiveAdaptationRequest);
+        connect(checkLatest, &QPushButton::clicked, this, &Workspace::checkCompatibilityOnline);
+        connect(openWizard, &QPushButton::clicked, this, &Workspace::openCompatibilityWizard);
+        connect(choosePack, &QPushButton::clicked, this, showEngineSettings_);
         tabs->addTab(training, QStringLiteral("训练项目"));
         tabs->addTab(ez::createLibraryPage(root_, defaultOutput_, *scheduler_, synthesis, tabs), QStringLiteral("声音与素材"));
         tabs->addTab(createHistory(tabs, synthesis), QStringLiteral("任务记录"));
         tabs->addTab(settings, QStringLiteral("设置"));
-        for (int index = 0; index < tabs->count(); ++index)
-            navigation->addItem(tabs->tabText(index));
+        const auto symbols = {ez::ui::PageSymbol::Home, ez::ui::PageSymbol::Synthesis,
+            ez::ui::PageSymbol::Training, ez::ui::PageSymbol::Library, ez::ui::PageSymbol::History,
+            ez::ui::PageSymbol::Settings};
+        int index = 0;
+        for (const auto symbol : symbols)
+            new QListWidgetItem(ez::ui::navigationIcon(symbol), tabs->tabText(index++), navigation);
         navigation->setCurrentRow(tabs->currentIndex());
         connect(navigation, &QListWidget::currentRowChanged, tabs, &QTabWidget::setCurrentIndex);
         connect(tabs, &QTabWidget::currentChanged, navigation, [navigation](int index) {
@@ -313,15 +486,17 @@ public:
             if (!id.isEmpty())
                 checkEngine(id);
         });
-        connect(digest_, &QPushButton::clicked, this, &Workspace::checkDigest);
+        connect(digest_, &QAction::triggered, this, &Workspace::checkDigest);
         connect(cancelCheck_, &QPushButton::clicked, this, [this] { cancelled_.store(true); });
         connect(copyReport, &QPushButton::clicked, this, [this] {
             QApplication::clipboard()->setText(report_->toPlainText());
         });
-        connect(report_, &QPlainTextEdit::textChanged, copyReport, [this, copyReport] {
-            copyReport->setEnabled(!report_->toPlainText().isEmpty());
+        connect(report_, &QPlainTextEdit::textChanged, this, [this, resultBar, homeFiller] {
+            const bool hasReport = !report_->document()->isEmpty();
+            resultBar->setVisible(hasReport);
+            report_->setVisible(hasReport);
+            homeFiller->setVisible(!hasReport);
         });
-        copyReport->setEnabled(false);
         connect(family_, &QComboBox::currentTextChanged, this, [this] {
             reloadCheckVoices();
             resetReport();
@@ -332,13 +507,13 @@ public:
                 reloadCheckVoices();
         });
         connect(start_, &QPushButton::clicked, this, &Workspace::toggleEngine);
-        connect(log, &QPushButton::clicked, this, [this] {
+        connect(log, &QAction::triggered, this, [this] {
             if (QFileInfo::exists(logPath()))
                 QDesktopServices::openUrl(QUrl::fromLocalFile(logPath()));
             else
                 showStatus(QStringLiteral("启动引擎后可查看日志"));
         });
-        connect(diagnostic, &QPushButton::clicked, this, [this] { showDiagnostics(); });
+        connect(diagnostic, &QAction::triggered, this, [this] { showDiagnostics(); });
         connect(&engine_, &ez::EngineManager::statusChanged, this, [this](const QString &message) {
             showStatus(message);
             refreshActions();
@@ -349,6 +524,7 @@ public:
                     ez::setWorkspaceSetting("currentEngine", currentLauncher());
                 resetReport();
                 refreshActions();
+                maybeCheckCompatibility();
             } catch (const std::exception &error) {
                 showStatus(failureMessage(error));
             }
@@ -417,16 +593,22 @@ private:
     QLabel *engineLocation_ = nullptr;
     QLabel *engineBadge_ = nullptr;
     QLabel *registryRevision_ = nullptr;
+    QWidget *adaptationActions_ = nullptr;
+    bool testWorkspace_ = false;
     QPlainTextEdit *report_ = nullptr;
     QLabel *status_ = nullptr;
     QPushButton *check_ = nullptr;
-    QPushButton *digest_ = nullptr;
+    QAction *digest_ = nullptr;
+    QWidget *resourceControls_ = nullptr;
     QPushButton *cancelCheck_ = nullptr;
     QPushButton *retryCheck_ = nullptr;
     QPushButton *start_ = nullptr;
     QPushButton *addEngine_ = nullptr;
     ez::TaskScheduler *scheduler_ = nullptr;
     std::function<void()> refreshSelection_;
+    std::function<void()> showEngineSettings_;
+    QLocalServer adaptationServer_;
+    QDateTime lastCompatibilityAttempt_;
 
     QString logPath() const { return root_ + "/engine-start.log"; }
     QString currentLauncher() const { return profiles_->currentData().toString(); }
@@ -449,29 +631,227 @@ private:
         status_->setVisible(!message.isEmpty());
     }
 
+    void checkCompatibilityOnline()
+    {
+        lastCompatibilityAttempt_ = QDateTime::currentDateTimeUtc();
+        showStatus(QStringLiteral("正在从 GitHub 检查整合包兼容清单…"));
+        scheduler_->compatibility().checkOnline();
+    }
+
+    void maybeCheckCompatibility()
+    {
+        if (testWorkspace_ || currentLauncher().isEmpty() || ez::workspaceSetting("compatibilityAutoCheck") != "true")
+            return;
+        const auto now = QDateTime::currentDateTimeUtc();
+        const auto lastCheck = QDateTime::fromString(ez::workspaceSetting("compatibilityLastCheck"), Qt::ISODate);
+        if ((!lastCheck.isValid() || lastCheck.secsTo(now) >= 24 * 60 * 60)
+            && (!lastCompatibilityAttempt_.isValid() || lastCompatibilityAttempt_.secsTo(now) >= 15 * 60))
+            checkCompatibilityOnline();
+    }
+
+    void openCompatibilityWizard()
+    {
+        try {
+            const auto launcher = currentLauncher();
+            if (launcher.isEmpty())
+                throw std::runtime_error(QStringLiteral("请先选择要验收的整合包。").toStdString());
+            const auto directory = ez::engineRoot(launcher);
+            const auto executable = QDir(QCoreApplication::applicationDirPath()).filePath("EZ-Compatibility-Wizard.exe");
+            if (!QFileInfo(executable).isFile())
+                throw std::runtime_error(QStringLiteral("找不到适配向导，请恢复便携目录中的 EZ-Compatibility-Wizard.exe。").toStdString());
+            if (!adaptationServer_.isListening()) {
+                adaptationServer_.setSocketOptions(QLocalServer::UserAccessOption);
+                if (!adaptationServer_.listen("EZ-Adaptation-" + QUuid::createUuid().toString(QUuid::WithoutBraces)))
+                    throw std::runtime_error(adaptationServer_.errorString().toStdString());
+            }
+            QStringList arguments{"--engine", directory, "--workspace-connection", adaptationServer_.serverName()};
+            if (workspaceTheme() == ez::ui::Theme::Light)
+                arguments << "--light-theme";
+            const auto baseline = scheduler_->compatibility().cachedRegistryPath();
+            if (!baseline.isEmpty())
+                arguments << "--baseline" << baseline;
+            if (!QProcess::startDetached(executable, arguments))
+                throw std::runtime_error(QStringLiteral("无法启动适配向导，请检查便携目录是否完整。").toStdString());
+        } catch (const std::exception &error) {
+            showStatus(failureMessage(error));
+        }
+    }
+
+    void receiveAdaptationRequest()
+    {
+        while (auto *client = adaptationServer_.nextPendingConnection()) {
+            client->setReadBufferSize(65537);
+            connect(client, &QLocalSocket::disconnected, client, &QObject::deleteLater);
+            QTimer::singleShot(60000, client, [client] { client->disconnectFromServer(); });
+            const auto reply = [client](bool ok, const QString &message) {
+                const auto response = QJsonDocument(QJsonObject{{"ok", ok}, {"message", message}}).toJson(QJsonDocument::Compact);
+                client->write(response + '\n');
+                client->disconnectFromServer();
+            };
+            const auto receive = [this, client, reply] {
+                if (client->property("adaptationRequestRead").toBool())
+                    return;
+                if (!client->canReadLine()) {
+                    if (client->bytesAvailable() > 65536)
+                        reply(false, QStringLiteral("适配向导请求过长。"));
+                    return;
+                }
+                client->setProperty("adaptationRequestRead", true);
+                const auto request = QJsonDocument::fromJson(client->readLine(65537)).object();
+                const auto path = request.value("manifest").toString();
+                if (request.value("action") != "apply" || path.isEmpty()) {
+                    reply(false, QStringLiteral("适配向导请求格式无效。"));
+                    return;
+                }
+                readAdaptationEvidence(path, [this, connection = QPointer<QLocalSocket>(client), reply]
+                    (const ez::CompatibilityTestEvidence &evidence, const QString &error) {
+                    if (!connection || connection->state() != QLocalSocket::ConnectedState)
+                        return;
+                    try {
+                        if (!error.isEmpty())
+                            throw std::runtime_error(error.toStdString());
+                        const auto message = applyAdaptationEvidence(evidence);
+                        showStatus(message);
+                        reply(true, message);
+                    } catch (const std::exception &failure) {
+                        reply(false, failureMessage(failure));
+                    }
+                });
+            };
+            connect(client, &QLocalSocket::readyRead, this, receive);
+            if (client->bytesAvailable())
+                receive();
+        }
+    }
+
+    void readAdaptationEvidence(const QString &path,
+        const std::function<void(const ez::CompatibilityTestEvidence &, const QString &)> &completed)
+    {
+        using Evidence = std::pair<ez::CompatibilityTestEvidence, QString>;
+        auto *watcher = new QFutureWatcher<Evidence>(this);
+        connect(watcher, &QFutureWatcher<Evidence>::finished, this, [watcher, completed] {
+            const auto [evidence, error] = watcher->result();
+            watcher->deleteLater();
+            completed(evidence, error);
+        });
+        watcher->setFuture(QtConcurrent::run([path] {
+            try {
+                return Evidence{ez::readCompatibilityTestEvidence(path), {}};
+            } catch (const std::exception &error) {
+                return Evidence{{}, failureMessage(error)};
+            }
+        }));
+    }
+
+    QString applyAdaptationEvidence(const ez::CompatibilityTestEvidence &evidence)
+    {
+        if (evidence.passed.isEmpty())
+            throw std::runtime_error(QStringLiteral("没有可应用的实测结果。请先在隔离工作台完成验收。").toStdString());
+        const auto count = scheduler_->compatibility().applyLocalResults(currentLauncher(), evidence.test, evidence.passed);
+        return count > 0 ? QStringLiteral("已应用 %1 项本机验收结果。").arg(count)
+            : QStringLiteral("正式清单已有这些项目的验收结论。");
+    }
+
+    void importAdaptationResults()
+    {
+        const auto path = QFileDialog::getOpenFileName(this, QStringLiteral("选择隔离工作台的测试清单"),
+            {}, QStringLiteral("本机测试清单 (registry-local-test.json);;JSON 文件 (*.json)"));
+        if (path.isEmpty())
+            return;
+        showStatus(QStringLiteral("正在核对隔离工作台的实测记录…"));
+        readAdaptationEvidence(path, [this](const ez::CompatibilityTestEvidence &evidence, const QString &error) {
+            try {
+                if (!error.isEmpty())
+                    throw std::runtime_error(error.toStdString());
+                if (!evidence.passed.isEmpty() && QMessageBox::question(this, QStringLiteral("应用本机验收结果"),
+                    QStringLiteral("读取到 %1 项通过记录。是否核对并应用到当前整合包？").arg(evidence.passed.size()),
+                    QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel) != QMessageBox::Yes) {
+                    showStatus(QStringLiteral("已取消应用。"));
+                    return;
+                }
+                showStatus(applyAdaptationEvidence(evidence));
+            } catch (const std::exception &failure) {
+                showStatus(failureMessage(failure));
+            }
+        });
+    }
+
+    void showLocalCompatibility()
+    {
+        const auto launcher = currentLauncher();
+        const auto installation = scheduler_->compatibility().inspect(launcher);
+        if (installation.localResults.isEmpty()) {
+            QMessageBox::information(this, QStringLiteral("本机验收"),
+                QStringLiteral("当前整合包没有本机验收记录。可从适配向导打开隔离工作台进行验收。"));
+            return;
+        }
+        QDialog dialog(this);
+        dialog.setWindowTitle(QStringLiteral("本机验收"));
+        dialog.resize(720, 360);
+        auto *layout = new QVBoxLayout(&dialog);
+        auto *table = new QTableWidget(installation.localResults.size(), 4, &dialog);
+        table->setHorizontalHeaderLabels({QStringLiteral("操作"), QStringLiteral("家族"), QStringLiteral("语种"), QStringLiteral("实际可用状态")});
+        table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+        table->horizontalHeader()->setStretchLastSection(true);
+        int index = 0;
+        for (const auto &value : installation.localResults) {
+            const auto record = value.toObject();
+            const auto operation = record.value("operation").toString();
+            const auto family = record.value("family").toString();
+            const auto language = record.value("language").toString();
+            const auto issue = installation.issue(operation, family, language);
+            const auto state = issue.isEmpty() ? (installation.locallyVerified(operation, family, language)
+                ? QStringLiteral("本机已验证") : QStringLiteral("采用正式清单")) : issue;
+            const QStringList cells{ez::operationLabel(operation), family, language, state.simplified()};
+            for (int column = 0; column < cells.size(); ++column) {
+                auto *item = new QTableWidgetItem(cells.at(column));
+                item->setToolTip(column == 3 ? state : cells.at(column));
+                table->setItem(index, column, item);
+            }
+            ++index;
+        }
+        layout->addWidget(table);
+        auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close, &dialog);
+        auto *revoke = buttons->addButton(QStringLiteral("撤销当前整合包的本机验收"), QDialogButtonBox::ActionRole);
+        connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+        connect(revoke, &QPushButton::clicked, &dialog, [this, &dialog, launcher] {
+            if (QMessageBox::question(&dialog, QStringLiteral("撤销本机验收"),
+                QStringLiteral("撤销后，当前整合包的功能将按正式清单重新判定。"),
+                QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel) != QMessageBox::Yes)
+                return;
+            try {
+                scheduler_->compatibility().revokeLocalResults(launcher);
+                dialog.accept();
+                showStatus(QStringLiteral("已撤销当前整合包的本机验收。"));
+            } catch (const std::exception &error) {
+                QMessageBox::warning(&dialog, QStringLiteral("无法撤销"), failureMessage(error));
+            }
+        });
+        layout->addWidget(buttons);
+        dialog.exec();
+    }
+
     QWidget *createSettings(QWidget *parent)
     {
         auto *page = new QWidget(parent);
         auto *pageLayout = new QVBoxLayout(page);
-        ez::ui::pageHeader(pageLayout, page, QStringLiteral("设置"));
+        auto *header = ez::ui::pageHeader(pageLayout, page, QStringLiteral("设置"));
         auto *scroll = new QScrollArea(page);
         scroll->setFrameShape(QFrame::NoFrame);
         scroll->setWidgetResizable(true);
         auto *body = new QWidget;
         body->setObjectName("settingsBody");
         auto *layout = new QVBoxLayout(body);
-        layout->setContentsMargins(0, 0, 0, 0);
-        layout->setSpacing(10);
+        layout->setContentsMargins(0, 0, 6, 0);
+        layout->setSpacing(12);
         scroll->setWidget(body);
         pageLayout->addWidget(scroll, 1);
         const auto section = [page, layout](const QString &title, const QString &description) {
             auto *card = new QWidget(page);
             card->setObjectName("card");
             auto *stack = new QVBoxLayout(card);
-            stack->setContentsMargins(15, 12, 15, 12);
-            auto *label = new QLabel(title, card);
-            label->setObjectName("sectionTitle");
-            stack->addWidget(label);
+            stack->setContentsMargins(16, 13, 16, 13);
+            stack->addWidget(ez::ui::sectionTitle(title, card));
             if (!description.isEmpty())
                 stack->addWidget(ez::ui::hint(description, card));
             auto *form = new QFormLayout;
@@ -479,11 +859,11 @@ private:
             form->setHorizontalSpacing(14);
             form->setVerticalSpacing(9);
             form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+            form->setRowWrapPolicy(QFormLayout::WrapLongRows);
             stack->addLayout(form);
             layout->addWidget(card);
             return form;
         };
-        auto *appearance = section(QStringLiteral("外观"), {});
         auto *theme = new QComboBox(page);
         theme->addItem(QStringLiteral("深色"), QStringLiteral("dark"));
         theme->addItem(QStringLiteral("浅色"), QStringLiteral("light"));
@@ -506,10 +886,13 @@ private:
                 showStatus(failureMessage(error));
             }
         }, Qt::QueuedConnection);
-        appearance->addRow(QStringLiteral("主题"), theme);
+        auto *themeLabel = new QLabel(QStringLiteral("主题"), page);
+        themeLabel->setObjectName("fieldLabel");
+        themeLabel->setBuddy(theme);
+        header->addWidget(themeLabel);
+        header->addWidget(theme);
 
-        auto *engineForm = section(QStringLiteral("GPT-SoVITS 引擎"),
-            QStringLiteral("添加整合包里的 go-webui.bat。"));
+        auto *engineForm = section(QStringLiteral("GPT-SoVITS 引擎"), {});
         auto *options = new QHBoxLayout;
         options->setSpacing(8);
         profiles_ = new QComboBox(page);
@@ -534,6 +917,7 @@ private:
         engineActions->addWidget(recheck);
         engineActions->addStretch();
         engineForm->addRow(engineActions);
+        auto *compatibilityForm = section(QStringLiteral("兼容与适配"), {});
         auto *registryActions = new QHBoxLayout;
         registryActions->setSpacing(8);
         registryRevision_ = ez::ui::hint({}, page);
@@ -542,12 +926,54 @@ private:
         registryActions->addWidget(registryRevision_, 1);
         registryActions->addWidget(updateRegistry);
         registryActions->addWidget(importRegistry);
-        engineForm->addRow(QStringLiteral("整合包兼容清单"), registryActions);
+        if (testWorkspace_) {
+            auto *endTest = new QPushButton(QStringLiteral("结束临时测试"), page);
+            registryActions->addWidget(endTest);
+            connect(endTest, &QPushButton::clicked, this, [this, endTest] {
+                if (engine_.active() || scheduler_->running()) {
+                    showStatus(QStringLiteral("请结束任务并停止引擎，再退出临时清单。"));
+                    return;
+                }
+                scheduler_->compatibility().endTest();
+                endTest->hide();
+                setWindowTitle(QStringLiteral("GPT-SoVITS · 适配验收工作台"));
+                refreshActions();
+                showStatus(QStringLiteral("已退出临时清单。可在当前测试工作台导入候选清单。"));
+            });
+        }
+        compatibilityForm->addRow(QStringLiteral("正式清单"), registryActions);
+        if (!testWorkspace_) {
+            auto *automatic = new QCheckBox(QStringLiteral("选包时自动检查兼容清单"), page);
+            automatic->setChecked(ez::workspaceSetting("compatibilityAutoCheck") == "true");
+            compatibilityForm->addRow(automatic);
+            connect(automatic, &QCheckBox::toggled, this, [this, automatic](bool checked) {
+                try {
+                    ez::setWorkspaceSetting("compatibilityAutoCheck", checked ? QStringLiteral("true") : QStringLiteral("false"));
+                    if (checked)
+                        maybeCheckCompatibility();
+                } catch (const std::exception &error) {
+                    const QSignalBlocker blocker(automatic);
+                    automatic->setChecked(!checked);
+                    showStatus(failureMessage(error));
+                }
+            });
+            auto *localActions = new QHBoxLayout;
+            auto *wizard = new QPushButton(QStringLiteral("打开适配向导"), page);
+            auto *localResults = new QPushButton(QStringLiteral("查看本机验收"), page);
+            auto *applyResults = new QPushButton(QStringLiteral("应用验收结果"), page);
+            wizard->setObjectName("quiet");
+            applyResults->setObjectName("quiet");
+            localActions->addWidget(localResults);
+            localActions->addWidget(wizard);
+            localActions->addWidget(applyResults);
+            localActions->addStretch();
+            compatibilityForm->addRow(localActions);
+            connect(wizard, &QPushButton::clicked, this, &Workspace::openCompatibilityWizard);
+            connect(localResults, &QPushButton::clicked, this, &Workspace::showLocalCompatibility);
+            connect(applyResults, &QPushButton::clicked, this, &Workspace::importAdaptationResults);
+        }
         connect(recheck, &QPushButton::clicked, this, &Workspace::recheckEngine);
-        connect(updateRegistry, &QPushButton::clicked, this, [this] {
-            showStatus(QStringLiteral("正在从 GitHub 检查整合包兼容清单…"));
-            scheduler_->compatibility().checkOnline();
-        });
+        connect(updateRegistry, &QPushButton::clicked, this, &Workspace::checkCompatibilityOnline);
         connect(importRegistry, &QPushButton::clicked, this, [this] {
             const auto path = QFileDialog::getOpenFileName(this, QStringLiteral("导入整合包兼容清单"),
                 {}, QStringLiteral("整合包兼容清单 (*.json)"));
@@ -763,7 +1189,8 @@ private:
                     auto detail = installation.issue(operation, selectedFamily);
                     QString status = QStringLiteral("不可用");
                     if (detail.isEmpty()) {
-                        status = QStringLiteral("已登记 · 可选");
+                        status = installation.locallyVerified(operation, selectedFamily) ? QStringLiteral("本机已验证")
+                            : QStringLiteral("已登记 · 可选");
                         detail = installation.report(operation, selectedFamily);
                         if (operation.startsWith("resume_"))
                             detail += QStringLiteral("\n需核对当前项目的输入签名和检查点。");
@@ -851,18 +1278,16 @@ private:
     {
         auto *page = new QWidget(parent);
         auto *layout = new QVBoxLayout(page);
-        ez::ui::pageHeader(layout, page, QStringLiteral("任务记录"));
-        auto *filters = new QHBoxLayout;
+        auto *header = ez::ui::pageHeader(layout, page, QStringLiteral("任务记录"));
         auto *batches = new QComboBox(page);
         ez::ui::fitComboBox(batches, 13);
         batches->setAccessibleName(QStringLiteral("按批次筛选任务"));
         batches->addItem(QStringLiteral("全部任务"));
         auto *retryBatch = new QPushButton(QStringLiteral("重试本批失败项"), page);
         auto *cancelBatch = new QPushButton(QStringLiteral("取消本批排队项"), page);
-        filters->addWidget(batches, 1);
-        filters->addWidget(retryBatch);
-        filters->addWidget(cancelBatch);
-        layout->addLayout(filters);
+        header->addWidget(batches);
+        header->addWidget(retryBatch);
+        header->addWidget(cancelBatch);
         auto *table = new QTableWidget(0, 4, page);
         table->setHorizontalHeaderLabels({QStringLiteral("创建时间"), QStringLiteral("操作"),
                                           QStringLiteral("状态"), QStringLiteral("结果")});
@@ -878,8 +1303,9 @@ private:
         pageControls->setContentsMargins(0, 0, 0, 0);
         auto *older = new QPushButton(QStringLiteral("下一页"), page);
         auto *newer = new QPushButton(QStringLiteral("上一页"), page);
+        older->setObjectName("quiet");
+        newer->setObjectName("quiet");
         auto *pageNumber = ez::ui::hint({}, page);
-        pageControls->addStretch();
         pageControls->addWidget(newer);
         pageControls->addWidget(pageNumber);
         pageControls->addWidget(older);
@@ -889,30 +1315,37 @@ private:
         empty->setWordWrap(true);
         empty->setText(QStringLiteral("生成语音或开始训练后，任务会出现在这里。"));
         layout->addWidget(empty, 1);
-        layout->addWidget(pagination);
         auto *actionBar = new QWidget(page);
         auto *actions = new QHBoxLayout(actionBar);
         actions->setContentsMargins(0, 0, 0, 0);
-        auto *cancel = new QPushButton(QStringLiteral("取消所选任务"), page);
-        auto *retry = new QPushButton(QStringLiteral("重试所选任务"), page);
         auto *open = new QPushButton(QStringLiteral("产物或日志"), page);
         auto *play = new QPushButton(QStringLiteral("播放成品"), page);
         play->setObjectName("primary");
-        auto *reuse = new QPushButton(QStringLiteral("复用合成参数"), page);
         auto *more = new QPushButton(QStringLiteral("更多操作"), page);
+        more->setObjectName("quiet");
+        more->setProperty("menuButton", true);
         auto *menu = new QMenu(more);
+        auto *reuse = menu->addAction(QStringLiteral("复用合成参数"));
+        auto *retry = new QAction(QStringLiteral("重试所选任务"), page);
+        auto *cancel = new QAction(QStringLiteral("取消所选任务"), page);
+        menu->addSeparator();
         auto *copyResult = menu->addAction(QStringLiteral("复制结果"));
         auto *exportJob = menu->addAction(QStringLiteral("导出所选任务诊断"));
         auto *filterBatch = menu->addAction(QStringLiteral("只看此批任务"));
         more->setMenu(menu);
         actions->addWidget(play);
         actions->addWidget(open);
-        actions->addWidget(reuse);
-        actions->addWidget(retry);
-        actions->addWidget(cancel);
+        auto *queueAction = new QPushButton(page);
+        actions->addWidget(queueAction);
+        connect(queueAction, &QPushButton::clicked, page, [cancel, retry] {
+            (cancel->isEnabled() ? cancel : retry)->trigger();
+        });
         actions->addWidget(more);
-        actions->addStretch();
-        layout->addWidget(actionBar);
+        auto *footer = new QHBoxLayout;
+        footer->addWidget(actionBar);
+        footer->addStretch();
+        footer->addWidget(pagination);
+        layout->addLayout(footer);
         const auto selection = [table] {
             const auto *item = table->item(ez::ui::selectedRow(table), 0);
             return item ? item->data(Qt::UserRole).toString() : QString();
@@ -1005,15 +1438,24 @@ private:
                 const auto audio = result.value("audio").toString();
                 const auto taskBatch = request.value("batch_id").toString();
                 auto operationText = names.value(operation, operation);
-                auto details = audio.isEmpty() ? message : audio;
-                auto tooltip = details;
+                auto details = audio.isEmpty() ? message : QFileInfo(audio).fileName();
+                auto tooltip = audio.isEmpty() ? message : audio;
+                const auto failure = result.value("failure").toObject();
+                const auto failurePhase = failure.value("phase").toString();
+                if (state == "failed" && !failurePhase.isEmpty()) {
+                    details = QStringLiteral("%1 · %2").arg(failurePhase, message);
+                    tooltip = details;
+                    const auto raw = failure.value("engine_detail").toString();
+                    if (!raw.isEmpty())
+                        tooltip += '\n' + raw;
+                }
                 if (!taskBatch.isEmpty()) {
                     operationText += QStringLiteral(" · %1/%2")
                         .arg(request.value("batch_index").toInt()).arg(request.value("batch_size").toInt());
                     const auto text = request.value("text").toString();
                     const auto outcome = audio.isEmpty() ? message : QFileInfo(audio).fileName();
-                    tooltip = details.isEmpty() ? text : text + '\n' + details;
-                    details = outcome.isEmpty() ? text : text + QStringLiteral(" · ") + outcome;
+                    tooltip = tooltip.isEmpty() ? text : text + '\n' + tooltip;
+                    details = outcome.isEmpty() ? text : outcome + QStringLiteral(" · ") + text;
                 }
                 if (row == table->rowCount())
                     table->insertRow(row);
@@ -1076,6 +1518,8 @@ private:
             reuse->setEnabled(operation && operation->data(Qt::UserRole).toString() == "synthesize");
             cancel->setEnabled(state == "queued" || state == "running");
             retry->setEnabled(state == "failed" || state == "interrupted" || state == "cancelled");
+            queueAction->setText(cancel->isEnabled() ? cancel->text() : retry->text());
+            queueAction->setVisible(cancel->isEnabled() || retry->isEnabled());
             more->setEnabled(status != nullptr);
             copyResult->setEnabled(result && !result->text().isEmpty());
             exportJob->setEnabled(status != nullptr);
@@ -1168,7 +1612,7 @@ private:
             if (const auto id = selection(); !id.isEmpty())
                 showDiagnostics(id);
         });
-        connect(cancel, &QPushButton::clicked, page, [this, selection] {
+        connect(cancel, &QAction::triggered, page, [this, selection] {
             if (const auto id = selection(); !id.isEmpty()) {
                 try {
                     scheduler_->cancel(id);
@@ -1177,7 +1621,7 @@ private:
                 }
             }
         });
-        connect(retry, &QPushButton::clicked, page, [this, selection] {
+        connect(retry, &QAction::triggered, page, [this, selection] {
             QSqlQuery query;
             query.prepare("SELECT launcher,request,operation FROM jobs WHERE id=? AND state IN ('failed','interrupted','cancelled')");
             query.addBindValue(selection());
@@ -1228,7 +1672,7 @@ private:
                 showStatus(failureMessage(error));
             }
         });
-        connect(reuse, &QPushButton::clicked, page, [parent, synthesis, selection] {
+        connect(reuse, &QAction::triggered, page, [parent, synthesis, selection] {
             QSqlQuery query;
             query.prepare("SELECT request FROM jobs WHERE id=? AND operation='synthesize'");
             query.addBindValue(selection());
@@ -1237,7 +1681,7 @@ private:
                 parent->setCurrentWidget(synthesis);
             }
         });
-        ez::ui::enableRowMenu(table, {play, open, reuse, retry, cancel}, {filterBatch, copyResult, exportJob});
+        ez::ui::enableRowMenu(table, {play, open}, {reuse, retry, cancel, filterBatch, copyResult, exportJob});
         return page;
     }
 
@@ -1248,19 +1692,31 @@ private:
         enginePath_->setCursorPosition(0);
         enginePath_->setToolTip(enginePath_->text());
         const auto installation = scheduler_->compatibility().inspect(currentLauncher());
-        registryRevision_->setText(QStringLiteral("修订 %1").arg(scheduler_->compatibility().revision()));
+        const auto &compatibility = scheduler_->compatibility();
+        registryRevision_->setText((compatibility.testing() ? QStringLiteral("临时测试 · 正式修订 %1") : QStringLiteral("修订 %1"))
+            .arg(compatibility.revision()));
         const auto description = installation.description();
-        engineLocation_->setText(selected ? description.section('\n', 0, 0)
+        const bool unknown = selected && !testWorkspace_ && installation.error.isEmpty() && installation.entry.isEmpty();
+        adaptationActions_->setVisible(unknown);
+        const auto summary = !installation.entry.isEmpty() && installation.error.isEmpty()
+            ? installation.entry.value("name").toString()
+            : unknown && installation.localResults.isEmpty()
+                ? QStringLiteral("当前整合包尚未适配，可打开向导验证所需功能。")
+                : description.section('\n', 0, 0);
+        engineLocation_->setText(selected ? summary
             : QStringLiteral("请在「设置」中添加 GPT-SoVITS 引擎路径。"));
         engineLocation_->setToolTip(selected ? description + '\n' + QDir::toNativeSeparators(currentLauncher()) : QString());
         engineBadge_->setToolTip(engine_.active() ? engine_.root() : QString());
         engineBadge_->setText(engine_.ready() ? QStringLiteral("引擎可使用") : engine_.active() ? QStringLiteral("引擎正在启动")
             : selected ? QStringLiteral("引擎未启动") : QStringLiteral("引擎未配置"));
         check_->setEnabled(selected && !checking_);
+        resourceControls_->setVisible(selected || engine_.active());
         digest_->setEnabled(!checking_);
-        cancelCheck_->setEnabled(checking_);
+        cancelCheck_->setVisible(checking_);
         retryCheck_->setEnabled(selected && !checking_ && failedCheck_->count() > 0);
         failedCheck_->setEnabled(retryCheck_->isEnabled());
+        retryCheck_->setVisible(failedCheck_->count() > 0);
+        failedCheck_->setVisible(failedCheck_->count() > 0);
         family_->setEnabled(!checking_);
         checkVoice_->setEnabled(!checking_);
         start_->setEnabled(selected || engine_.active());
@@ -1285,6 +1741,7 @@ private:
         profiles_->setCurrentIndex(match >= 0 ? match : (profiles_->count() ? 0 : -1));
         resetReport();
         refreshSelection_();
+        maybeCheckCompatibility();
     }
 
     void recheckEngine()
@@ -1316,16 +1773,7 @@ private:
         if (launcher.isEmpty())
             return;
         try {
-            const auto root = ez::engineRoot(launcher);
-            const auto path = ez::checkedPath(launcher);
-            QSqlQuery query;
-            query.prepare("INSERT OR IGNORE INTO engines(name, launcher) VALUES (?, ?)");
-            query.addBindValue(QFileInfo(root).fileName());
-            query.addBindValue(path);
-            query.exec();
-            checkQuery(query);
-            ez::setWorkspaceSetting("currentEngine", path);
-            reloadProfiles(path);
+            reloadProfiles(saveEngineLauncher(launcher));
             showStatus(QStringLiteral("引擎已保存，可回到工作台检查资源或启动。"));
         } catch (const std::exception &error) {
             QMessageBox::warning(this, QStringLiteral("无法添加引擎"), failureMessage(error));
@@ -1511,6 +1959,7 @@ int main(int argc, char **argv)
         return 0;
     QApplication app(argc, argv);
     QApplication::setStyle("Fusion");
+    ez::ui::localizeStandardControls();
     app.setApplicationName("EZ-GPT-SoVITS");
     app.setOrganizationName("EZ-GPT-SoVITS");
     app.setApplicationVersion(QStringLiteral(EZ_APP_VERSION));
@@ -1519,17 +1968,37 @@ int main(int argc, char **argv)
     parser.addHelpOption();
     parser.addVersionOption();
     const QCommandLineOption dataOption("data-root", "Set the directory for EZ data.", "directory");
+    const QCommandLineOption testListOption("compatibility-test", "Open a separate workspace with a temporary compatibility list.", "file");
     const QCommandLineOption probeOption("probe-engine", "Start, check and stop a test engine.", "go-webui.bat");
     const QCommandLineOption jobOption("probe-job", "Run a test job using a started test engine.", "request.json");
     const QCommandLineOption queueOption("probe-queue", "Run the persistent scheduler in command-line verification.");
     const QCommandLineOption cancelOption("probe-cancel-file", "Cancel the first queue job when this verification file is created.", "path");
     const QCommandLineOption smokeOption("smoke-test", "Show the workspace and quit after startup.");
-    parser.addOptions({dataOption, probeOption, jobOption, queueOption, cancelOption, smokeOption});
+    const QCommandLineOption importOption("import-portable", "Copy a portable workspace into a new data directory.", "directory");
+    parser.addOptions({dataOption, testListOption, probeOption, jobOption, queueOption, cancelOption, smokeOption, importOption});
     parser.process(app);
 
     try {
+        const ez::InstallationUse use(ez::installedProduct(QCoreApplication::applicationDirPath()));
         const auto portableData = QCoreApplication::applicationDirPath() + "/data";
-        const auto requested = parser.isSet(dataOption) ? parser.value(dataOption) : portableData;
+        const auto installed = !parser.isSet(dataOption) && !parser.isSet(testListOption)
+            ? ez::installedWorkspaceRoot(QCoreApplication::applicationDirPath()) : QString();
+        auto requested = parser.isSet(dataOption) ? parser.value(dataOption) : installed.isEmpty() ? portableData : installed;
+        ez::CompatibilityTestList test;
+        if (parser.isSet(testListOption)) {
+            if (parser.isSet(dataOption) || parser.isSet(probeOption) || parser.isSet(importOption))
+                throw std::runtime_error(QStringLiteral("适配测试会使用独立目录。请移除 data-root、probe-engine 和 import-portable 参数。").toStdString());
+            const auto path = ez::checkedPath(parser.value(testListOption));
+            test = ez::loadCompatibilityTestList(path);
+            requested = QFileInfo(path).absolutePath() + "/test-workspace";
+        }
+        if (parser.isSet(importOption)) {
+            const std::atomic_bool cancel = false;
+            ez::copyPortableWorkspace(parser.value(importOption), requested, cancel);
+        } else if (!installed.isEmpty() && !parser.isSet(probeOption) && !parser.isSet(smokeOption)
+                   && !importPortableOnFirstLaunch(installed)) {
+            return 0;
+        }
         const auto root = prepareDataRoot(requested);
         const auto defaultOutput = root + "/outputs";
         QLockFile lock(ez::checkedPath(root + "/workspace.lock"));
@@ -1550,10 +2019,14 @@ int main(int argc, char **argv)
         };
         if (!ez::openWorkspacePaths(root, preview))
             return 0;
-        if (parser.isSet(probeOption)) {
+        if (!test.directory.isEmpty())
+            saveEngineLauncher(test.directory + "/go-webui.bat");
+        if (parser.isSet(probeOption) || (!test.directory.isEmpty() && parser.isSet(queueOption))) {
             ez::EngineManager engine;
             if (parser.isSet(queueOption)) {
                 ez::TaskScheduler scheduler(root, defaultOutput, engine);
+                if (!test.directory.isEmpty())
+                    scheduler.compatibility().beginTest(test);
                 QFile source(ez::checkedPath(parser.value(jobOption)));
                 if (!source.open(QIODevice::ReadOnly))
                     return 3;
@@ -1568,7 +2041,8 @@ int main(int argc, char **argv)
                         return 3;
                     batch.append(request);
                 }
-                const auto submitted = scheduler.enqueueBatch(parser.value(probeOption), batch);
+                const auto launcher = test.directory.isEmpty() ? parser.value(probeOption) : test.directory + "/go-webui.bat";
+                const auto submitted = scheduler.enqueueBatch(launcher, batch);
                 const auto checkBatch = [&app, &submitted] {
                     bool failed = false;
                     QSqlQuery query;
@@ -1638,7 +2112,10 @@ int main(int argc, char **argv)
             engine.start(launcher, root + "/engine-start.log", registry.inspect(launcher).adapter);
             return app.exec();
         }
-        Workspace window(root, defaultOutput);
+        Workspace window(root, defaultOutput, test);
+        ez::ui::prepareTaskbarWindow(window);
+        if (test.directory.isEmpty())
+            setWorkbenchTaskbarIdentity(window);
         window.show();
         if (parser.isSet(smokeOption))
             QTimer::singleShot(750, &app, &QApplication::quit);

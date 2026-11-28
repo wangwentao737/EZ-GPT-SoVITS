@@ -266,9 +266,11 @@ private:
     QLabel *empty_;
     QPlainTextEdit *details_;
     QLabel *status_;
-    QAction *useVoice_;
-    QPushButton *rename_;
-    QPushButton *remove_;
+    QWidget *selectionBar_;
+    QPushButton *useVoice_;
+    QAction *rename_;
+    QAction *remove_;
+    QPushButton *manage_;
     QPushButton *play_;
     QPushButton *folder_;
 };
@@ -278,7 +280,14 @@ LibraryPage::LibraryPage(QString root, const QString &defaultOutput, TaskSchedul
     : QWidget(tabs), root_(std::move(root)), synthesis_(synthesis)
 {
     auto *layout = new QVBoxLayout(this);
-    ui::pageHeader(layout, this, QStringLiteral("声音与素材"));
+    auto *header = ui::pageHeader(layout, this, QStringLiteral("声音与素材"));
+    auto *folders = new QPushButton(QStringLiteral("打开分类目录"), this);
+    folders->setObjectName("quiet");
+    folders->setProperty("menuButton", true);
+    header->addWidget(folders);
+    auto *importVoice = new QPushButton(QStringLiteral("导入声音"), this);
+    importVoice->setObjectName("primary");
+    header->addWidget(importVoice);
     auto *filters = new QHBoxLayout;
     kind_ = new QComboBox(this);
     kind_->addItem(QStringLiteral("全部类型"), -1);
@@ -305,10 +314,10 @@ LibraryPage::LibraryPage(QString root, const QString &defaultOutput, TaskSchedul
     ui::styleTable(table_);
     table_->horizontalHeader()->setSectionResizeMode(QHeaderView::Interactive);
     table_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
+    table_->horizontalHeader()->setSectionResizeMode(4, QHeaderView::Stretch);
     table_->setColumnWidth(1, 110);
     table_->setColumnWidth(2, 92);
     table_->setColumnWidth(3, 128);
-    table_->setColumnWidth(4, 156);
     layout->addWidget(table_, 1);
     empty_ = new QLabel(QStringLiteral("导入声音，或在训练完成后将新声音保存到这里。"), this);
     empty_->setObjectName("emptyState");
@@ -318,23 +327,29 @@ LibraryPage::LibraryPage(QString root, const QString &defaultOutput, TaskSchedul
     table_->hide();
     details_ = new QPlainTextEdit(this);
     details_->setReadOnly(true);
-    details_->setPlaceholderText(QStringLiteral("选择一项可查看文件和关联记录。"));
+    details_->setLineWrapMode(QPlainTextEdit::NoWrap);
     details_->setMaximumHeight(120);
+    details_->setAccessibleName(QStringLiteral("所选素材详情"));
     layout->addWidget(details_);
 
-    auto *actions = new QHBoxLayout;
-    auto *importVoice = new QPushButton(QStringLiteral("导入声音"), this);
-    importVoice->setObjectName("primary");
-    useVoice_ = new QAction(QStringLiteral("使用此声音"), this);
-    rename_ = new QPushButton(QStringLiteral("重命名声音"), this);
+    selectionBar_ = new QWidget(this);
+    auto *actions = new QHBoxLayout(selectionBar_);
+    actions->setContentsMargins(0, 0, 0, 0);
+    useVoice_ = new QPushButton(QStringLiteral("使用此声音"), selectionBar_);
+    useVoice_->setObjectName("primary");
     play_ = new QPushButton(QStringLiteral("播放"), this);
     folder_ = new QPushButton(QStringLiteral("所在目录"), this);
-    remove_ = new QPushButton(QStringLiteral("移除素材"), this);
-    auto *folders = new QPushButton(QStringLiteral("打开分类目录"), this);
-    for (auto *button : {importVoice, rename_, play_, folder_, remove_, folders})
+    manage_ = new QPushButton(QStringLiteral("管理所选项"), selectionBar_);
+    manage_->setObjectName("quiet");
+    manage_->setProperty("menuButton", true);
+    auto *manageMenu = new QMenu(manage_);
+    rename_ = manageMenu->addAction(QStringLiteral("重命名声音"));
+    remove_ = manageMenu->addAction(QStringLiteral("移除素材"));
+    manage_->setMenu(manageMenu);
+    for (auto *button : {useVoice_, play_, folder_, manage_})
         actions->addWidget(button);
     actions->addStretch();
-    layout->addLayout(actions);
+    layout->addWidget(selectionBar_);
     status_ = ui::hint({}, this);
     layout->addWidget(status_);
 
@@ -371,13 +386,13 @@ LibraryPage::LibraryPage(QString root, const QString &defaultOutput, TaskSchedul
         tabs->setCurrentWidget(synthesis);
         synthesis->importVoice();
     });
-    connect(useVoice_, &QAction::triggered, this, [this, tabs] {
+    connect(useVoice_, &QPushButton::clicked, this, [this, tabs] {
         const auto id = selection().mid(6);
         synthesis_->refreshVoices(id);
         tabs->setCurrentWidget(synthesis_);
     });
-    connect(rename_, &QPushButton::clicked, this, &LibraryPage::renameVoice);
-    connect(remove_, &QPushButton::clicked, this, &LibraryPage::removeCopy);
+    connect(rename_, &QAction::triggered, this, &LibraryPage::renameVoice);
+    connect(remove_, &QAction::triggered, this, &LibraryPage::removeCopy);
     connect(play_, &QPushButton::clicked, this, [=, this] {
         const auto file = library_.files.constFind(selection());
         if (file == library_.files.cend())
@@ -420,7 +435,7 @@ LibraryPage::LibraryPage(QString root, const QString &defaultOutput, TaskSchedul
         });
     }
     folders->setMenu(menu);
-    ui::enableRowMenu(table_, {rename_, play_, folder_, remove_}, {useVoice_});
+    ui::enableRowMenu(table_, {useVoice_, play_, folder_}, {rename_, remove_});
     showDetails();
 }
 
@@ -528,20 +543,26 @@ void LibraryPage::showDetails()
     const auto selected = selection();
     const auto preset = selected.startsWith("voice:") ? library_.voices.constFind(selected.mid(6)) : library_.voices.cend();
     const auto file = library_.files.constFind(selected);
-    useVoice_->setEnabled(preset != library_.voices.cend());
-    rename_->setEnabled(useVoice_->isEnabled());
-    remove_->setEnabled(file != library_.files.cend() && file->managedCopy);
-    play_->setEnabled(file != library_.files.cend()
+    const bool hasVoice = preset != library_.voices.cend();
+    const bool hasFile = file != library_.files.cend();
+    const bool canRemove = hasFile && file->managedCopy;
+    selectionBar_->setVisible(hasVoice || hasFile);
+    details_->setVisible(hasVoice || hasFile);
+    useVoice_->setVisible(hasVoice);
+    rename_->setVisible(hasVoice);
+    remove_->setVisible(canRemove);
+    manage_->setVisible(hasVoice || canRemove);
+    play_->setVisible(hasFile
                       && (file->kind == Reference || file->kind == Recording || file->kind == Clip || file->kind == Output));
-    folder_->setEnabled(file != library_.files.cend());
-    if (preset != library_.voices.cend()) {
+    folder_->setVisible(hasFile);
+    if (hasVoice) {
         const auto &settings = preset->settings;
         const auto description = QStringLiteral("GPT 权重 · %1\nSoVITS 权重 · %2\n参考音频 · %3\n参考文本 · %4\n参考语言 · %5\n默认台词语言 · %6")
             .arg(settings.value("gpt").toString(), settings.value("sovits").toString(),
                  settings.value("reference").toString(), settings.value("prompt").toString(),
                  settings.value("prompt_language").toString(), settings.value("default_language").toString(QStringLiteral("中文")));
         details_->setPlainText(description);
-    } else if (file != library_.files.cend()) {
+    } else if (hasFile) {
         QStringList description{QDir::toNativeSeparators(file->path), associated(*file)};
         for (const auto &id : file->jobs)
             description << QStringLiteral("任务 · %1").arg(library_.jobs.value(id, id));

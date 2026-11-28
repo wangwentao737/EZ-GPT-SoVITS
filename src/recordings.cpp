@@ -1,5 +1,6 @@
 #include "recordings.h"
 #include "engine.h"
+#include "waveexport.h"
 
 #include <windows.h>
 #include <QCryptographicHash>
@@ -135,6 +136,68 @@ QString copyRecordings(const RecordingPlan &plan, const QString &directory, cons
     } catch (const std::exception &error) {
         return QString::fromUtf8(error.what());
     }
+}
+
+ClipHealthIssue trainingAnnotationIssue(const QString &text, const QString &language)
+{
+    static const QStringList supported{"zh", "en", "ja", "yue", "ko"};
+    if (text.trimmed().isEmpty())
+        return ClipHealthIssue::EmptyText;
+    if (text.contains('|') || text.contains('\n') || text.contains('\r')
+        || !supported.contains(language.trimmed().toLower()))
+        return ClipHealthIssue::InvalidAnnotation;
+    return ClipHealthIssue::None;
+}
+
+TrainingDataHealth checkTrainingClips(const QList<TrainingClip> &clips, const std::atomic_bool &cancel,
+                                      std::atomic_int &completed)
+{
+    TrainingDataHealth health;
+    for (const auto &clip : clips) {
+        if (cancel.load()) {
+            health.cancelled = true;
+            break;
+        }
+        ++completed;
+        if (clip.excluded) {
+            health.issues[ClipHealthIssue::Excluded].insert(clip.id);
+            continue;
+        }
+        const auto annotation = trainingAnnotationIssue(clip.text, clip.language);
+        if (annotation != ClipHealthIssue::None)
+            health.issues[annotation].insert(clip.id);
+        QString path;
+        try {
+            path = checkedPath(clip.path);
+        } catch (const std::exception &) {
+            health.issues[ClipHealthIssue::MissingAudio].insert(clip.id);
+            continue;
+        }
+        const QFileInfo file(path);
+        if (!file.isFile() || !file.isReadable()) {
+            health.issues[ClipHealthIssue::MissingAudio].insert(clip.id);
+            continue;
+        }
+        qint64 duration = 0;
+        try {
+            duration = recordingDurationUs(path, cancel);
+        } catch (const std::exception &) {
+            if (cancel.load()) {
+                health.cancelled = true;
+                break;
+            }
+            health.issues[ClipHealthIssue::UndecodableAudio].insert(clip.id);
+            continue;
+        }
+        if (annotation == ClipHealthIssue::None && duration > 0) {
+            ++health.valid;
+            health.durationUs += duration;
+        } else if (annotation == ClipHealthIssue::None) {
+            ++health.unconfirmedAudio;
+        }
+    }
+    health.cancelled |= cancel.load();
+    return health;
 }
 
 }

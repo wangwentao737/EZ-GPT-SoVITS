@@ -15,6 +15,7 @@
 #include <QTimer>
 #include <QUrl>
 #include <QtEndian>
+#include <functional>
 #include <limits>
 #include <stdexcept>
 
@@ -24,6 +25,11 @@ namespace {
 constexpr int sampleRate = 48000;
 constexpr int sampleBytes = 2;
 constexpr qint64 maxPcmBytes = std::numeric_limits<quint32>::max() - 36;
+
+class AudioDecoderUnavailable : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
 
 void require(bool ok, const QString &message)
 {
@@ -114,51 +120,45 @@ qint64 convertedPcmBytes(const QString &source)
     return rate ? ((qint64(decodedFrames) * sampleRate + rate / 2) / rate) * sampleBytes : 0;
 }
 
-qint64 decodeWave(const WaveExportItem &item, QSaveFile &output, qint64 remaining, const std::atomic_bool &cancel)
+void readAudioBuffers(const QString &path, const QAudioFormat &format, const std::atomic_bool &cancel,
+                      const std::function<void(const QAudioBuffer &)> &consume)
 {
     QAudioDecoder decoder;
-    require(decoder.isSupported(), QStringLiteral("本机音频解码器不可用。"));
-    QAudioFormat format;
-    format.setSampleRate(sampleRate);
-    format.setChannelCount(1);
-    format.setSampleFormat(QAudioFormat::Int16);
-    decoder.setAudioFormat(format);
-    decoder.setSource(QUrl::fromLocalFile(checkedPath(item.source)));
+    if (!decoder.isSupported())
+        throw AudioDecoderUnavailable(QStringLiteral("本机音频解码器不可用。").toStdString());
+    if (format.isValid())
+        decoder.setAudioFormat(format);
+    decoder.setSource(QUrl::fromLocalFile(checkedPath(path)));
     QEventLoop loop;
     QTimer watchdog;
     watchdog.setInterval(200);
     QElapsedTimer lastAudio;
     lastAudio.start();
-    const auto expected = convertedPcmBytes(item.source);
-    require(expected <= remaining, QStringLiteral("合并文件超出 RIFF 大小上限。"));
-    qint64 bytes = 0;
-    QByteArray lastSample;
     QString error;
     bool finished = false;
+    bool unavailable = false;
     QObject::connect(&decoder, &QAudioDecoder::bufferReady, &loop, [&] {
         const auto buffer = decoder.read();
-        const auto count = expected > 0 ? qMin<qint64>(buffer.byteCount(), expected - bytes) : buffer.byteCount();
-        const auto decoded = buffer.format();
-        if (!buffer.isValid() || decoded.sampleRate() != sampleRate || decoded.channelCount() != 1
-            || decoded.sampleFormat() != QAudioFormat::Int16 || count > remaining - bytes
-            || output.write(buffer.constData<char>(), count) != count) {
-            error = QStringLiteral("无法写入统一格式的 WAV，或文件超出 RIFF 大小上限。");
+        try {
+            require(buffer.isValid() && buffer.frameCount() > 0, QStringLiteral("解码没有返回有效的音频数据。"));
+            consume(buffer);
+            lastAudio.restart();
+        } catch (const std::exception &failure) {
+            error = QString::fromUtf8(failure.what());
             loop.quit();
-            return;
         }
-        if (count >= sampleBytes)
-            lastSample = QByteArray(buffer.constData<char>() + count - sampleBytes, sampleBytes);
-        bytes += count;
-        lastAudio.restart();
     });
     QObject::connect(&decoder, &QAudioDecoder::finished, &loop, [&] { finished = true; loop.quit(); });
-    QObject::connect(&decoder, qOverload<QAudioDecoder::Error>(&QAudioDecoder::error), &loop, [&] {
+    QObject::connect(&decoder, qOverload<QAudioDecoder::Error>(&QAudioDecoder::error), &loop, [&](QAudioDecoder::Error code) {
         error = decoder.errorString();
+        unavailable = code == QAudioDecoder::ResourceError || code == QAudioDecoder::AccessDeniedError
+            || code == QAudioDecoder::NotSupportedError;
         loop.quit();
     });
     QObject::connect(&watchdog, &QTimer::timeout, &loop, [&] {
         if (cancel.load() || lastAudio.elapsed() > 30000) {
-            error = cancel.load() ? QStringLiteral("已取消导出。") : QStringLiteral("读取音频超时。");
+            error = cancel.load() ? QStringLiteral("已取消音频处理。") : QStringLiteral("读取音频超时。");
+            unavailable = !cancel.load();
             loop.quit();
         }
     });
@@ -168,19 +168,107 @@ qint64 decodeWave(const WaveExportItem &item, QSaveFile &output, qint64 remainin
         loop.exec();
     }
     decoder.stop();
-    require(error.isEmpty() && finished && bytes > 0 && bytes % sampleBytes == 0,
-        QStringLiteral("合并时无法解码 %1。%2").arg(item.source, error));
+    if (unavailable)
+        throw AudioDecoderUnavailable(error.toStdString());
+    require(error.isEmpty() && finished, QStringLiteral("无法解码 %1。%2").arg(path, error));
+}
+
+qint64 decodeWave(const WaveExportItem &item, QIODevice *output, qint64 remaining, const std::atomic_bool &cancel)
+{
+    QAudioFormat format;
+    format.setSampleRate(sampleRate);
+    format.setChannelCount(1);
+    format.setSampleFormat(QAudioFormat::Int16);
+    const auto expected = convertedPcmBytes(item.source);
+    require(expected <= remaining, QStringLiteral("合并文件超出 RIFF 大小上限。"));
+    qint64 bytes = 0;
+    QByteArray lastSample;
+    readAudioBuffers(item.source, format, cancel, [&](const QAudioBuffer &buffer) {
+        const auto count = expected > 0 ? qMin<qint64>(buffer.byteCount(), expected - bytes) : buffer.byteCount();
+        const auto decoded = buffer.format();
+        require(decoded.sampleRate() == sampleRate && decoded.channelCount() == 1
+            && decoded.sampleFormat() == QAudioFormat::Int16 && count <= remaining - bytes
+            && (!output || output->write(buffer.constData<char>(), count) == count),
+            QStringLiteral("无法写入统一格式的 WAV，或文件超出 RIFF 大小上限。"));
+        if (count >= sampleBytes)
+            lastSample = QByteArray(buffer.constData<char>() + count - sampleBytes, sampleBytes);
+        bytes += count;
+    });
+    require(bytes > 0 && bytes % sampleBytes == 0, QStringLiteral("解码后的音频长度异常 %1").arg(item.source));
     if (expected > bytes) {
         // Some Qt FFmpeg backends discard the resampler's final filter tail.
         const auto missing = expected - bytes;
         require(missing <= sampleRate * sampleBytes / 50 && lastSample.size() == sampleBytes
-            && output.write(lastSample.repeated(int(missing / sampleBytes))) == missing,
+            && (!output || output->write(lastSample.repeated(int(missing / sampleBytes))) == missing),
             QStringLiteral("解码后的音频长度异常 %1").arg(item.source));
         bytes = expected;
     }
     return bytes;
 }
 
+struct WaveInterval {
+    qint64 firstSample;
+    qint64 endSample;
+};
+
+QList<WaveInterval> mergeTimeline(const QList<WaveExportItem> &items, QIODevice *output, int gapMs,
+                                  const std::atomic_bool &cancel)
+{
+    require(!items.isEmpty() && gapMs >= 0 && gapMs <= 10000, QStringLiteral("导出项或停顿设置无效。"));
+    const QByteArray silence(gapMs * (sampleRate / 1000) * sampleBytes, '\0');
+    QList<WaveInterval> intervals;
+    qint64 pcm = 0;
+    for (const auto &item : items) {
+        readVerified(item, nullptr, cancel);
+        if (!intervals.isEmpty()) {
+            require(silence.size() <= maxPcmBytes - pcm && (!output || output->write(silence) == silence.size()),
+                QStringLiteral("无法写入句间停顿。"));
+            pcm += silence.size();
+        }
+        const auto first = pcm / sampleBytes;
+        pcm += decodeWave(item, output, maxPcmBytes - pcm, cancel);
+        intervals.append({first, pcm / sampleBytes});
+        readVerified(item, nullptr, cancel);
+    }
+    checkCancel(cancel);
+    return intervals;
+}
+
+QString subtitleTimestamp(qint64 sample)
+{
+    const auto milliseconds = (sample * 1000 + sampleRate / 2) / sampleRate;
+    return QStringLiteral("%1:%2:%3,%4").arg(milliseconds / 3600000, 2, 10, QChar('0'))
+        .arg(milliseconds / 60000 % 60, 2, 10, QChar('0')).arg(milliseconds / 1000 % 60, 2, 10, QChar('0'))
+        .arg(milliseconds % 1000, 3, 10, QChar('0'));
+}
+
+}
+
+qint64 recordingDurationUs(const QString &path, const std::atomic_bool &cancel)
+{
+    QFile wave(checkedPath(path));
+    require(wave.open(QIODevice::ReadOnly), QStringLiteral("无法读取录音。"));
+    const auto header = wave.read(12);
+    require(header.size() == 12 && header.mid(8) == "WAVE", QStringLiteral("录音的 WAV 文件头无效。"));
+    if (header.startsWith("RIFF"))
+        require(qFromLittleEndian<quint32>(header.constData() + 4) + qint64(8) <= wave.size(),
+            QStringLiteral("录音的 WAV 数据不完整。"));
+    wave.close();
+    QMap<int, qint64> frames;
+    try {
+        readAudioBuffers(path, {}, cancel, [&](const QAudioBuffer &buffer) {
+            const auto rate = buffer.format().sampleRate();
+            require(rate > 0, QStringLiteral("录音的采样率无效。"));
+            frames[rate] += buffer.frameCount();
+        });
+    } catch (const AudioDecoderUnavailable &) {
+        return 0;
+    }
+    qint64 duration = 0;
+    for (auto item = frames.cbegin(); item != frames.cend(); ++item)
+        duration += (item.value() * 1000000 + item.key() / 2) / item.key();
+    require(duration > 0, QStringLiteral("录音没有可解码的音频。"));
+    return duration;
 }
 
 QString exportOrderedWaves(const QList<WaveExportItem> &items, const QString &directory,
@@ -240,27 +328,45 @@ QString exportMergedWave(const QList<WaveExportItem> &items, const QString &file
         const auto target = checkedPath(filename);
         QSaveFile output(target);
         const auto header = waveHeader(0);
-        qint64 pcm = 0;
-        require(!items.isEmpty() && gapMs >= 0 && gapMs <= 10000, QStringLiteral("导出项或停顿设置无效。"));
         require(output.open(QIODevice::WriteOnly) && output.write(header) == header.size(),
             QStringLiteral("无法创建 WAV 暂存文件。"));
-        const QByteArray silence(gapMs * (sampleRate / 1000) * sampleBytes, '\0');
-        for (qsizetype index = 0; index < items.size(); ++index) {
-            readVerified(items.at(index), nullptr, cancel);
-            if (index > 0) {
-                require(silence.size() <= maxPcmBytes - pcm && output.write(silence) == silence.size(),
-                    QStringLiteral("无法写入句间停顿。"));
-                pcm += silence.size();
-            }
-            pcm += decodeWave(items.at(index), output, maxPcmBytes - pcm, cancel);
-            readVerified(items.at(index), nullptr, cancel);
-        }
-        checkCancel(cancel);
+        const auto timeline = mergeTimeline(items, &output, gapMs, cancel);
+        const auto pcm = timeline.constLast().endSample * sampleBytes;
         const auto completed = waveHeader(quint32(pcm));
         require(output.size() == header.size() + pcm && output.seek(0) && output.write(completed) == completed.size(),
             QStringLiteral("合并 WAV 的长度校验失败。"));
         require((overwrite || !QFileInfo::exists(target)) && output.commit(),
             QStringLiteral("成品位置已有同名文件，或无法保存合并 WAV。"));
+        return {};
+    } catch (const std::exception &error) {
+        return QString::fromUtf8(error.what());
+    }
+}
+
+QString exportScriptSubtitles(const QList<WaveExportItem> &items, const QString &filename, int gapMs,
+                              bool overwrite, const std::atomic_bool &cancel)
+{
+    try {
+        const auto timeline = mergeTimeline(items, nullptr, gapMs, cancel);
+        const auto target = checkedPath(filename);
+        QSaveFile output(target);
+        require(output.open(QIODevice::WriteOnly), QStringLiteral("无法创建 SRT 暂存文件。"));
+        for (qsizetype index = 0; index < timeline.size(); ++index) {
+            checkCancel(cancel);
+            const auto &interval = timeline.at(index);
+            auto text = items.at(index).text.trimmed();
+            text.replace("\r\n", "\n");
+            text.replace('\r', '\n');
+            auto lines = text.split('\n', Qt::SkipEmptyParts);
+            lines.removeIf([](const auto &line) { return line.trimmed().isEmpty(); });
+            require(!lines.isEmpty(), QStringLiteral("第 %1 条台词缺少字幕文本。").arg(index + 1));
+            const auto block = QStringLiteral("%1\r\n%2 --> %3\r\n%4\r\n\r\n").arg(index + 1)
+                .arg(subtitleTimestamp(interval.firstSample), subtitleTimestamp(interval.endSample), lines.join("\r\n")).toUtf8();
+            require(output.write(block) == block.size(), QStringLiteral("无法写入 SRT 字幕。"));
+        }
+        checkCancel(cancel);
+        require((overwrite || !QFileInfo::exists(target)) && output.commit(),
+            QStringLiteral("成品位置已有同名文件，或无法保存 SRT。"));
         return {};
     } catch (const std::exception &error) {
         return QString::fromUtf8(error.what());

@@ -1,0 +1,4 @@
+#pragma once
+
+#define EZ_APP_ICON_RESOURCE_ID 201
+#define EZ_APP_DISPLAY_NAME_RESOURCE_ID 101

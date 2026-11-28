@@ -1,22 +1,28 @@
 #include "workspacepaths.h"
 #include "engine.h"
+#include "installuse.h"
 #include "settings.h"
 
 #include <QCryptographicHash>
 #include <QDateTime>
 #include <QDir>
+#include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QMap>
+#include <QLockFile>
 #include <QRegularExpression>
 #include <QReadWriteLock>
 #include <QSaveFile>
+#include <QScopeGuard>
 #include <QSet>
 #include <QSqlDatabase>
 #include <QSqlError>
 #include <QSqlQuery>
+#include <QStandardPaths>
+#include <QTemporaryDir>
 #include <QUuid>
 #include <algorithm>
 #include <stdexcept>
@@ -305,6 +311,98 @@ void invalidateTraining(QJsonObject &project)
 QString resolvedWorkspacePath(const QString &path)
 {
     return mapPath(path, false);
+}
+
+QString installedWorkspaceRoot(const QString &applicationDir)
+{
+    const auto identifier = installedProduct(applicationDir);
+    if (identifier.isEmpty())
+        return {};
+    return checkedPath(QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation) + '/' + identifier + "/data");
+}
+
+void copyPortableWorkspace(const QString &source, const QString &target, const std::atomic_bool &cancel)
+{
+    auto original = checkedPath(source);
+    if (!QFileInfo(original + "/library.sqlite").isFile())
+        original = checkedPath(original + "/data");
+    if (!QFileInfo(original + "/library.sqlite").isFile())
+        fail(QStringLiteral("所选目录中找不到便携版的 library.sqlite。"));
+    const auto destination = checkedPath(target);
+    if (original.compare(destination, Qt::CaseInsensitive) == 0 || !below(destination, original).isEmpty()
+        || !below(original, destination).isEmpty())
+        fail(QStringLiteral("源目录和安装版数据目录必须位于独立位置。"));
+    const auto parent = QFileInfo(destination).absolutePath();
+    if (!QDir().mkpath(parent))
+        fail(QStringLiteral("无法建立安装版的数据目录。"));
+    QLockFile targetLock(checkedPath(destination + ".migration.lock"));
+    QLockFile sourceLock(checkedPath(original + "/workspace.lock"));
+    if (!targetLock.tryLock() || !sourceLock.tryLock())
+        fail(QStringLiteral("请关闭正在使用这些数据的工作台后再迁入。"));
+    if (QFileInfo::exists(destination)
+        && (!QFileInfo(destination).isDir() || !QDir(destination).entryList(QDir::AllEntries | QDir::Hidden
+            | QDir::System | QDir::NoDotAndDotDot).isEmpty()))
+        fail(QStringLiteral("安装版已有数据，无法迁入整个便携工作区。"));
+    QTemporaryDir stage(parent + "/.portable-import-XXXXXX");
+    if (!stage.isValid())
+        fail(QStringLiteral("无法创建迁入暂存目录。"));
+    const auto temporary = checkedPath(stage.path());
+    const auto checkCancel = [&] {
+        if (cancel.load())
+            fail(QStringLiteral("已取消便携数据迁入。"));
+    };
+    const auto copy = [&](const QString &from, const QString &relative) {
+        checkCancel();
+        QFile input(checkedPath(from));
+        const auto file = checkedPath(temporary + '/' + relative);
+        QFile output(file);
+        if (!QDir().mkpath(QFileInfo(file).absolutePath()) || !input.open(QIODevice::ReadOnly)
+            || !output.open(QIODevice::WriteOnly | QIODevice::NewOnly))
+            fail(QStringLiteral("无法迁入 %1。").arg(relative));
+        const auto size = input.size();
+        qint64 copied = 0;
+        while (copied < size) {
+            checkCancel();
+            const auto chunk = input.read(qMin<qint64>(1024 * 1024, size - copied));
+            if (chunk.isEmpty() || output.write(chunk) != chunk.size())
+                fail(QStringLiteral("迁入文件时读取或写入失败：%1").arg(relative));
+            copied += chunk.size();
+        }
+        if (input.size() != size || !output.flush())
+            fail(QStringLiteral("迁入文件发生变化或无法写入：%1").arg(relative));
+    };
+    for (const auto &category : {QStringLiteral("assets"), QStringLiteral("projects"), QStringLiteral("outputs"), QStringLiteral("jobs")}) {
+        const auto folder = checkedPath(original + '/' + category);
+        QDirIterator files(folder, QDir::Files | QDir::Hidden | QDir::NoSymLinks, QDirIterator::Subdirectories);
+        while (files.hasNext()) {
+            const auto path = files.next();
+            copy(path, QDir(original).relativeFilePath(path));
+        }
+    }
+    for (const auto &filename : {QStringLiteral("compat-registry-v1.json"), QStringLiteral("compat-local-v1.json"), QStringLiteral("engine-start.log")}) {
+        if (QFileInfo(original + '/' + filename).isFile())
+            copy(original + '/' + filename, filename);
+    }
+    checkCancel();
+    {
+        const auto connection = QUuid::createUuid().toString(QUuid::Id128);
+        const auto release = qScopeGuard([&] { QSqlDatabase::removeDatabase(connection); });
+        auto db = QSqlDatabase::addDatabase("QSQLITE", connection);
+        db.setConnectOptions("QSQLITE_OPEN_READONLY;QSQLITE_BUSY_TIMEOUT=5000");
+        db.setDatabaseName(checkedPath(original + "/library.sqlite"));
+        if (!db.open())
+            fail(db.lastError().text());
+        QSqlQuery query(db);
+        query.prepare("VACUUM INTO ?");
+        query.addBindValue(checkedPath(temporary + "/library.sqlite"));
+        execute(query);
+    }
+    checkCancel();
+    QDir targetParent(parent);
+    const auto name = QFileInfo(destination).fileName();
+    if ((QFileInfo::exists(destination) && !targetParent.rmdir(name))
+        || !targetParent.rename(QFileInfo(temporary).fileName(), name))
+        fail(QStringLiteral("无法发布已迁入的数据目录。"));
 }
 
 QString nextArtifactPath(const QString &directory, const QString &type, const QString &extension,

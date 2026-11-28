@@ -19,6 +19,7 @@ class QSpinBox;
 namespace ez {
 
 class TaskScheduler;
+namespace ui { class EngineCompatibilityActions; }
 
 class SynthesisPanel final : public QWidget {
     Q_OBJECT
@@ -38,6 +39,7 @@ signals:
     void engineDetailsRequested();
     void engineRecheckRequested();
     void engineSwitchRequested();
+    void engineAdaptationRequested();
 
 private:
     void showEvent(QShowEvent *event) override;
@@ -75,11 +77,12 @@ private:
     QLabel *status_ = nullptr;
     QLabel *compatibilityStatus_ = nullptr;
     QLabel *lineCount_ = nullptr;
-    QWidget *compatibilityActions_ = nullptr;
+    ui::EngineCompatibilityActions *compatibilityActions_ = nullptr;
     QPushButton *generate_ = nullptr;
     QLabel *batchSummary_ = nullptr;
     QPushButton *viewBatch_ = nullptr;
     QMediaPlayer *player_ = nullptr;
+    QWidget *outputActions_ = nullptr;
     QPushButton *play_ = nullptr;
     QPushButton *export_ = nullptr;
     QPushButton *folder_ = nullptr;

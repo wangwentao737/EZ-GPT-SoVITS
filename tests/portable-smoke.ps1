@@ -5,11 +5,12 @@ param(
 $ErrorActionPreference = 'Stop'
 $portablePath = (Resolve-Path -LiteralPath $Portable).Path
 $program = Join-Path $portablePath 'EZ-GPT-SoVITS.exe'
+$wizard = Join-Path $portablePath 'EZ-Compatibility-Wizard.exe'
 $scratchName = 'smoke-' + [guid]::NewGuid().ToString('N')
 $scratch = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot "../.test/$scratchName"))
 
-function Invoke-Desktop([string]$Arguments) {
-    $process = Start-Process -FilePath $program -ArgumentList $Arguments -WindowStyle Hidden -PassThru
+function Invoke-Desktop([string]$Arguments, [string]$Executable = $program) {
+    $process = Start-Process -FilePath $Executable -ArgumentList $Arguments -WindowStyle Hidden -PassThru
     if (-not $process.WaitForExit(30000)) {
         Stop-Process -Id $process.Id
         throw "Desktop verification timed out: $Arguments"
@@ -17,7 +18,7 @@ function Invoke-Desktop([string]$Arguments) {
     return $process.ExitCode
 }
 
-foreach ($file in @('EZ-GPT-SoVITS.exe', 'Qt6Core.dll', 'msvcp140.dll', 'vcruntime140.dll',
+foreach ($file in @('EZ-GPT-SoVITS.exe', 'EZ-Compatibility-Wizard.exe', 'Qt6Core.dll', 'msvcp140.dll', 'vcruntime140.dll',
     'plugins/platforms/qwindows.dll', 'plugins/sqldrivers/qsqlite.dll', 'plugins/multimedia/ffmpegmediaplugin.dll')) {
     if (-not (Test-Path -LiteralPath (Join-Path $portablePath $file) -PathType Leaf)) {
         throw "Missing packaged dependency: $file"
@@ -36,6 +37,9 @@ try {
     }
     if (-not (Test-Path -LiteralPath (Join-Path $dataDirectory 'library.sqlite'))) {
         throw 'The desktop did not initialize its local database.'
+    }
+    if ((Invoke-Desktop '--smoke-test' $wizard) -ne 0) {
+        throw 'The standalone compatibility wizard could not start.'
     }
 
     $engine = Join-Path $scratch 'engine (test)'

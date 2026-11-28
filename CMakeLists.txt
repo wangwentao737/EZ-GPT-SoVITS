@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(EZ_GPT_SoVITS VERSION 0.1.23 LANGUAGES CXX)
+project(EZ_GPT_SoVITS VERSION 0.1.24 LANGUAGES CXX)
 
 if(NOT WIN32 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
     message(FATAL_ERROR "EZ-GPT-SoVITS requires Windows x64")
@@ -17,6 +17,7 @@ qt_add_executable(EZ-GPT-SoVITS WIN32
     src/ui.cpp src/ui.h
     src/engine.cpp src/engine.h
     src/compatibility.cpp src/compatibility.h
+    src/compatverification.cpp src/compatverification.h
     src/resources.cpp src/resources.h
     src/diagnostics.cpp src/diagnostics.h
     src/jobs.cpp src/jobs.h
@@ -26,6 +27,7 @@ qt_add_executable(EZ-GPT-SoVITS WIN32
     src/synthesis.cpp src/synthesis.h
     src/voiceverification.cpp src/voiceverification.h
     src/training.cpp src/training.h
+    src/projectarchive.cpp src/projectarchive.h
     src/recordings.cpp src/recordings.h
     src/scriptlines.cpp src/scriptlines.h
     src/waveexport.cpp src/waveexport.h
@@ -34,7 +36,7 @@ target_include_directories(EZ-GPT-SoVITS PRIVATE assets)
 target_compile_definitions(EZ-GPT-SoVITS PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN EZ_APP_VERSION="${PROJECT_VERSION}")
 target_compile_options(EZ-GPT-SoVITS PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
 target_link_libraries(EZ-GPT-SoVITS PRIVATE
-    Qt6::Widgets Qt6::Network Qt6::Sql Qt6::Multimedia Qt6::Concurrent iphlpapi ws2_32 dwmapi
+    Qt6::Widgets Qt6::Network Qt6::Sql Qt6::Multimedia Qt6::Concurrent iphlpapi ws2_32 dwmapi shell32 propsys ole32
 )
 set(EZ_ENGINE_CONTRACTS engine/20261006-contract.json engine/0725-cu124-contract.json)
 qt_add_resources(EZ-GPT-SoVITS "engine_bridge"
@@ -44,7 +46,7 @@ qt_add_resources(EZ-GPT-SoVITS "engine_bridge"
 qt_add_resources(EZ-GPT-SoVITS "branding"
     PREFIX "/branding"
     BASE assets
-    FILES assets/app-icon.png
+    FILES assets/app-icon.png assets/app-icon.ico
 )
 qt_add_resources(EZ-GPT-SoVITS "control_icons"
     PREFIX "/controls"
@@ -53,14 +55,15 @@ qt_add_resources(EZ-GPT-SoVITS "control_icons"
 )
 qt_add_executable(EZ-Compatibility-Wizard WIN32
     assets/app-icon.rc
+    src/compatwizardmain.cpp src/compatwizard.h
     src/compatwizard.cpp src/compatdraft.cpp src/compatdraft.h
-    src/engine.cpp src/engine.h src/compatibility.cpp src/compatibility.h
+    src/engine.cpp src/engine.h src/compatibility.cpp src/compatibility.h src/compatverification.cpp src/compatverification.h
     src/resources.cpp src/resources.h src/ui.cpp src/ui.h
 )
 target_include_directories(EZ-Compatibility-Wizard PRIVATE assets)
 target_compile_definitions(EZ-Compatibility-Wizard PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN EZ_APP_VERSION="${PROJECT_VERSION}")
 target_compile_options(EZ-Compatibility-Wizard PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
-target_link_libraries(EZ-Compatibility-Wizard PRIVATE Qt6::Widgets Qt6::Network Qt6::Concurrent iphlpapi ws2_32)
+target_link_libraries(EZ-Compatibility-Wizard PRIVATE Qt6::Widgets Qt6::Network Qt6::Sql Qt6::Concurrent iphlpapi ws2_32)
 qt_add_resources(EZ-Compatibility-Wizard "wizard_registry"
     PREFIX "/"
     FILES ${EZ_ENGINE_CONTRACTS} compat/registry-v1.json
@@ -68,7 +71,7 @@ qt_add_resources(EZ-Compatibility-Wizard "wizard_registry"
 qt_add_resources(EZ-Compatibility-Wizard "wizard_branding"
     PREFIX "/branding"
     BASE assets
-    FILES assets/app-icon.png
+    FILES assets/app-icon.png assets/app-icon.ico
 )
 qt_add_resources(EZ-Compatibility-Wizard "wizard_controls"
     PREFIX "/controls"
@@ -76,7 +79,7 @@ qt_add_resources(EZ-Compatibility-Wizard "wizard_controls"
     FILES assets/chevron-down.png assets/chevron-up.png assets/checkmark.png
 )
 install(TARGETS EZ-GPT-SoVITS EZ-Compatibility-Wizard RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
-install(FILES README.md THIRD_PARTY.md DESTINATION .)
+install(FILES README.md RELEASE_NOTES.md THIRD_PARTY.md DESTINATION .)
 install(FILES ${EZ_ENGINE_CONTRACTS} DESTINATION engine)
 install(FILES compat/registry-v1.json compat/acceptance-20261006.md
               compat/acceptance-0725-cu124.md compat/registration-template.md
@@ -101,9 +104,9 @@ if(EZ_BUILD_CHECKS)
     find_package(Qt6 6.8 REQUIRED COMPONENTS Test)
     qt_add_executable(EZ-component-checks
         tests/workflow-components.cpp
-        src/waveexport.cpp src/recordings.cpp src/engine.cpp src/resources.cpp src/compatibility.cpp
-        src/scriptlines.cpp src/compatdraft.cpp src/synthesis.cpp
-        src/training.cpp src/jobs.cpp src/settings.cpp src/workspacepaths.cpp src/voiceverification.cpp src/ui.cpp
+        src/waveexport.cpp src/recordings.cpp src/engine.cpp src/resources.cpp src/compatibility.cpp src/compatverification.cpp
+        src/scriptlines.cpp src/compatdraft.cpp src/compatwizard.cpp src/synthesis.cpp
+        src/training.cpp src/projectarchive.cpp src/jobs.cpp src/settings.cpp src/workspacepaths.cpp src/voiceverification.cpp src/ui.cpp
     )
     target_include_directories(EZ-component-checks PRIVATE src)
     target_compile_definitions(EZ-component-checks PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN EZ_APP_VERSION="${PROJECT_VERSION}")

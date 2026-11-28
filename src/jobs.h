@@ -28,6 +28,8 @@ QString jobActivityText(const JobActivity &activity);
 
 void startJobProcess(QProcess &worker, const EngineManager &engine, const QString &root,
                      const QString &job, QJsonObject request);
+QJsonObject checkProjectTraining(const QString &engine, const QString &adapter, const QString &temporary,
+                                const QJsonObject &request, const std::atomic_bool &cancel);
 
 class TaskScheduler final : public QObject {
     Q_OBJECT
@@ -60,10 +62,11 @@ private:
     QStringList enqueueRequests(const QString &launcher, const QList<QJsonObject> &requests,
                                 QJsonObject project = {}, bool trial = false);
     void failQueued(const QString &launcher, const QString &message);
+    void recordTestStartup(const QString &launcher, bool ready);
     void finish(bool processSucceeded, QString message);
     void startArchive(QJsonObject result);
     void finishArchive();
-    void settle(const QJsonObject &result, const QString &message = {});
+    void settle(const QJsonObject &result, const QString &message = {}, const QJsonObject &failure = {});
     void forceCancel();
     void continueAfterCancellation();
     void removeStagedWeights(const QString &id, const QJsonObject &request);
@@ -82,6 +85,7 @@ private:
     qint64 engineLogOffset_ = 0;
     QJsonObject activeRequest_;
     QJsonObject activeVoiceVersion_;
+    QJsonObject activeTestReceipt_;
     QString activeEngineFingerprint_;
     EngineManager &engine_;
     CompatibilityRegistry compatibility_;

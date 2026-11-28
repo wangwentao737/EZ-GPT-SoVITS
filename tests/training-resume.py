@@ -8,6 +8,7 @@ from pathlib import Path
 import runpy
 import sqlite3
 import subprocess
+import tempfile
 import time
 import uuid
 
@@ -87,6 +88,7 @@ def main():
     parser.add_argument("--engine", type=Path, default=scratch / "engine-20261006")
     parser.add_argument("--prepared", type=Path, default=scratch / "training/prepare.json")
     parser.add_argument("--voice", type=Path, default=scratch / "synthesis/fixtures/synthesis.json")
+    parser.add_argument("--archive-checks", type=Path, help="Resume both real checkpoints after round-tripping through a project archive.")
     args = parser.parse_args()
     run = runpy.run_path(str(workspace / "tests/training-integrity.py"))["run"]
     shared = runpy.run_path(str(workspace / "tests/live-cancellation.py"))
@@ -107,7 +109,7 @@ def main():
         labels.append(f"{clip.as_posix()}|{speaker}|{language}|{text}")
     annotation = project / "labels.list"
     annotation.write_text("\n".join(labels) + "\n", encoding="utf-8")
-    prepared = {**fixture, "operation": "prepare", "experiment": "ez_" + uuid.uuid4().hex,
+    prepared = {**fixture, "id": uuid.uuid4().hex, "operation": "prepare", "experiment": "ez_" + uuid.uuid4().hex,
                 "project": str(project), "source": str(clips), "annotation": str(annotation),
                 "batch": 1, "epochs": 3}
     [result] = run(program, engine, data, [prepared], expected=0)
@@ -123,17 +125,37 @@ def main():
         [invalid] = run(program, engine, data, [{**resumed, "batch": 2}], expected=3)
         assert invalid[1] == "failed" and "训练设置、数据或引擎文件已变更" in invalid[2], invalid
         assert not (data / "jobs" / invalid[0] / "training-run.json").exists()
-        [restored] = run(program, engine, data, [resumed], expected=0)
+        resumed_data = data
+        resumed_project = project
+        if args.archive_checks:
+            resumed_data = Path(tempfile.gettempdir()) / f"ez-resume-archive-{uuid.uuid4().hex}"
+            archive = data / f"{operation}.ez-project"
+            helper = subprocess.run(
+                [str(args.archive_checks.resolve(strict=True)), "--project-archive-recover-training", str(data),
+                 str(resumed_data), str(archive), job, weights.get("sovits", "")],
+                capture_output=True, encoding="utf-8", errors="replace", timeout=300, creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            assert helper.returncode == 0, (helper.stdout, helper.stderr, data, resumed_data)
+            resumed = json.loads(helper.stdout.splitlines()[-1])
+            resumed_project = Path(resumed["project"])
+            assert resumed_project.is_relative_to(resumed_data) and resumed["resume_job"] != job
+            print(f"{operation}: verified archive restore into {resumed_data}.", flush=True)
+        [restored] = run(program, engine, resumed_data, [resumed], expected=0)
         assert restored[1] == "succeeded", restored
         result = json.loads(restored[3])
         assert 0 < result["resume_epoch"] < resumed["epochs"], result
         assert Path(result["checkpoints"]) != original_run
-        weight = workspace_path(data, result["weight"])
-        assert weight.is_file() and weight.is_relative_to(project)
+        weight = workspace_path(resumed_data, result["weight"])
+        assert weight.is_file() and weight.is_relative_to(resumed_project)
         assert sha256(checkpoint) == original_digest
-        weights[operation.removeprefix("train_")] = weight.as_posix()
-        receipt = json.loads((data / "jobs" / restored[0] / "training-run.json").read_text(encoding="utf-8"))
-        assert receipt["resume_job"] == job and receipt["resume_epoch"] == result["resume_epoch"]
+        kind = operation.removeprefix("train_")
+        if resumed_data != data:
+            exported_weight = project / f"restored-{kind}{weight.suffix}"
+            clone_file(weight, exported_weight)
+            weight = exported_weight
+        weights[kind] = weight.as_posix()
+        receipt = json.loads((resumed_data / "jobs" / restored[0] / "training-run.json").read_text(encoding="utf-8"))
+        assert receipt["resume_job"] == resumed["resume_job"] and receipt["resume_epoch"] == result["resume_epoch"]
         print(f"{operation}: restored from epoch {result['resume_epoch']}; completed epoch {resumed['epochs']}. "
               "Changed parameters rejected and original checkpoint preserved.", flush=True)
 

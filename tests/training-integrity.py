@@ -51,7 +51,7 @@ def run(program, engine, data, requests, expected):
         ))
 
 
-def clone_dataset(source, target, missing=None, duplicate=False):
+def clone_dataset(source, target, missing=None, duplicate=False, empty_semantics=False):
     target.mkdir()
     for name in ("2-name2text.txt", "6-name2semantic.tsv", "3-bert", "4-cnhubert", "5-wav32k", "ez-dataset.json"):
         old = source / name
@@ -59,6 +59,8 @@ def clone_dataset(source, target, missing=None, duplicate=False):
         if name == "6-name2semantic.tsv" and duplicate:
             content = old.read_text(encoding="utf-8").splitlines()
             new.write_text("\n".join([*content, content[1]]) + "\n", encoding="utf-8")
+        elif name == "6-name2semantic.tsv" and empty_semantics:
+            new.write_text("item_name\tsemantic_audio\n", encoding="utf-8")
         elif old.is_dir():
             shutil.copytree(old, new, copy_function=clone, ignore=(
                 (lambda _folder, filenames: [missing] if missing in filenames else [])
@@ -138,11 +140,12 @@ def main():
         print("Long original filenames, audio bytes, and reviewed annotations were preserved.", flush=True)
     print(f"Real preparation: {prepared['sample_count']} samples and their required artifacts matched.", flush=True)
 
-    missing_id, duplicate_id = identifier(), identifier()
+    missing_id, duplicate_id, empty_id = identifier(), identifier(), identifier()
     missing = next(iter(manifest["samples"]))
     artifact = engine_names[missing] if engine_names is not None else missing
     clone_dataset(dataset, engine / "logs" / missing_id, missing=artifact + ".pt")
     clone_dataset(dataset, engine / "logs" / duplicate_id, duplicate=True)
+    clone_dataset(dataset, engine / "logs" / empty_id, empty_semantics=True)
     changed = project / "changed.list"
     changed.write_text(annotation.read_text(encoding="utf-8").replace("\n", " edited\n", 1), encoding="utf-8")
 
@@ -162,16 +165,23 @@ def main():
     rows = run(args.app, engine, data, [
         {**train, "experiment": missing_id},
         {**train, "experiment": duplicate_id},
+        {**train, "experiment": empty_id},
         {**train, "annotation": str(changed)},
         train,
         {**train, "operation": "train_gpt"},
     ], expected=3)
-    assert len(rows) == 5, rows
-    for (job, state, message, _), expected in zip(rows[:3], (missing, "重复样本", "标注与预处理版本不同"), strict=True):
+    assert len(rows) == 6, rows
+    for (job, state, message, _), expected in zip(
+        rows[:4], (missing, "重复样本", "语义提取阶段没有产出有效记录", "标注与预处理版本不同"), strict=True
+    ):
         assert state == "failed" and expected in message, (state, message)
         assert not (data / "jobs" / job / "training-run.json").exists()
+    empty_job = rows[2][0]
+    failure = json.loads(rows[2][3])["failure"]
+    assert failure["phase"] == "语义提取" and failure["retry"] == "prepare", failure
+    assert "clip_name" not in failure and (data / "jobs" / empty_job / failure["log_file"]).is_file(), failure
     runs = []
-    for kind, (job, state, message, result) in zip(("sovits", "gpt"), rows[3:], strict=True):
+    for kind, (job, state, message, result) in zip(("sovits", "gpt"), rows[4:], strict=True):
         assert state == "succeeded", (state, message)
         output = json.loads(result)
         updates = [entry for entry in progress_updates(data, job) if entry["unit"] == "轮"]

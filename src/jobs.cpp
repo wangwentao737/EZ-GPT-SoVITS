@@ -1,4 +1,5 @@
 #include "jobs.h"
+#include "compatverification.h"
 #include "engine.h"
 #include "resources.h"
 #include "settings.h"
@@ -20,7 +21,6 @@
 #include <QStorageInfo>
 #include <QUuid>
 #include <QtConcurrentRun>
-#include <QtEndian>
 #include <stdexcept>
 #include <utility>
 #include <windows.h>
@@ -62,29 +62,42 @@ QJsonObject readResult(const QString &path)
     return QJsonDocument::fromJson(file.readAll()).object();
 }
 
-bool isArchivedWave(const QString &path, const QJsonObject &receipt)
+QJsonObject trainingFailureRecord(const QString &job, const QString &operation, const QString &raw)
 {
-    QFile file(checkedPath(path));
-    if (!file.open(QIODevice::ReadOnly) || file.size() <= 44)
-        return false;
-    const auto header = file.read(12);
-    if (header.size() != 12 || !header.startsWith("RIFF") || header.mid(8) != "WAVE"
-        || qFromLittleEndian<quint32>(header.constData() + 4) + qint64(8) != file.size()) {
-        return false;
+    if (operation.isEmpty() || operation == "synthesize")
+        return {};
+    QJsonObject failure;
+    QFile output(checkedPath(job + "/result.log"));
+    if (output.open(QIODevice::ReadOnly) && output.seek(qMax<qint64>(0, output.size() - 64 * 1024))) {
+        while (!output.atEnd()) {
+            const auto line = output.readLine();
+            if (line.startsWith("EZ_FAILURE "))
+                failure = QJsonDocument::fromJson(line.mid(11)).object();
+        }
     }
-    if (!receipt.contains("sha256") && !receipt.contains("bytes"))
-        return true; // Receipts written before audio checksums were recorded.
-    const auto digest = receipt.value("sha256").toString().toLatin1();
-    QCryptographicHash hash(QCryptographicHash::Sha256);
-    return receipt.value("bytes").toInteger() == file.size() && digest.size() == 64
-        && file.seek(0) && hash.addData(&file) && hash.result().toHex() == digest;
+    if (failure.value("phase").toString().isEmpty()) {
+        QFile progress(checkedPath(job + "/progress.json"));
+        if (progress.open(QIODevice::ReadOnly) && progress.size() <= 4096) {
+            const auto state = QJsonDocument::fromJson(progress.read(4096)).object();
+            failure["phase"] = state.value("phase").toString().left(100);
+        }
+        if (failure.value("phase").toString().isEmpty())
+            failure["phase"] = operationLabel(operation);
+    }
+    if (!raw.trimmed().isEmpty())
+        failure["engine_detail"] = raw.trimmed().right(20000);
+    if (QFileInfo(checkedPath(job + "/error.log")).isFile())
+        failure["log_file"] = QStringLiteral("error.log");
+    else if (QFileInfo(output).isFile())
+        failure["log_file"] = QStringLiteral("result.log");
+    return failure;
 }
 
 QString compatibilityIssue(const EngineInstallation &installation, const QJsonObject &request, bool trial)
 {
     const auto operation = compatibilityOperation(request);
     const auto family = request.value("family").toString();
-    const auto language = request.value("asr_language").toString("zh");
+    const auto language = compatibilityLanguage(request);
     const auto issue = installation.issue(operation, family, language, trial);
     if (!issue.isEmpty())
         return issue;
@@ -243,6 +256,37 @@ void startJobProcess(QProcess &worker, const EngineManager &engine, const QStrin
     worker.start();
 }
 
+QJsonObject checkProjectTraining(const QString &engine, const QString &adapter, const QString &temporary,
+                                const QJsonObject &request, const std::atomic_bool &cancel)
+{
+    const auto bridge = prepareBridge(temporary, adapter);
+    const auto input = temporary + "/restore-request.json";
+    save(input, json(request));
+    QProcess worker;
+    configureWorker(worker, engine);
+    worker.setArguments({"-I", "-X", "utf8", "-B", "-u", bridge, adapter, "--check-project-training", input});
+    worker.start();
+    if (!worker.waitForStarted(5000))
+        fail(QStringLiteral("无法启动目标整合包的训练校验：%1").arg(worker.errorString()));
+    while (worker.state() != QProcess::NotRunning) {
+        if (cancel.load()) {
+            worker.kill();
+            worker.waitForFinished(5000);
+            fail(QStringLiteral("已取消训练资料校验。"));
+        }
+        worker.waitForFinished(200);
+    }
+    if (worker.exitStatus() != QProcess::NormalExit || worker.exitCode() != 0) {
+        const auto detail = QString::fromUtf8(worker.readAllStandardError()).trimmed().section('\n', -1);
+        fail(QStringLiteral("无法使用归档训练资料。%1").arg(detail));
+    }
+    for (const auto &line : worker.readAllStandardOutput().split('\n')) {
+        if (line.startsWith("EZ_RESULT "))
+            return QJsonDocument::fromJson(line.mid(10)).object();
+    }
+    fail(QStringLiteral("目标整合包未返回训练资料校验结果。"));
+}
+
 TaskScheduler::TaskScheduler(QString dataRoot, QString defaultOutputRoot, EngineManager &engine, QObject *parent)
     : QObject(parent), root_(std::move(dataRoot)), defaultOutputRoot_(std::move(defaultOutputRoot)),
       engine_(engine), compatibility_(root_, engine_)
@@ -260,6 +304,9 @@ TaskScheduler::TaskScheduler(QString dataRoot, QString defaultOutputRoot, Engine
     execute(query);
     query.prepare("CREATE INDEX IF NOT EXISTS jobs_script_line ON jobs(json_extract(CAST(request AS TEXT),'$.line_id'))"
                   " WHERE operation='synthesize' AND json_valid(CAST(request AS TEXT))");
+    execute(query);
+    query.prepare("CREATE INDEX IF NOT EXISTS jobs_training_project ON jobs(json_extract(CAST(request AS TEXT),'$.id'))"
+                  " WHERE operation<>'synthesize' AND json_valid(CAST(request AS TEXT))");
     execute(query);
     query.prepare("SELECT id,request FROM jobs WHERE state='running' AND operation='synthesize'");
     execute(query);
@@ -289,7 +336,7 @@ TaskScheduler::TaskScheduler(QString dataRoot, QString defaultOutputRoot, Engine
                 continue;
             if (version == 1 || version == 2)
                 QFile::remove(checkedPath(partialWavePath(audio)));
-            if (isArchivedWave(audio, completion))
+            if (validArchivedWave(audio, completion))
                 update(id, "succeeded", {}, completion);
         } catch (const std::exception &) {
             // An unavailable artifact stays in the interrupted task list.
@@ -314,6 +361,7 @@ TaskScheduler::TaskScheduler(QString dataRoot, QString defaultOutputRoot, Engine
     });
     connect(&engine_, &EngineManager::readinessChanged, this, [this](bool ready) {
         if (ready) {
+            recordTestStartup(engine_.root() + "/go-webui.bat", true);
             next();
         } else if (!cancelling_) {
             if (worker_.state() != QProcess::NotRunning)
@@ -323,6 +371,7 @@ TaskScheduler::TaskScheduler(QString dataRoot, QString defaultOutputRoot, Engine
         }
     });
     connect(&engine_, &EngineManager::instanceFailed, this, [this](const QString &launcher, const QString &message) {
+        recordTestStartup(launcher, false);
         if (running() && archiveReceipt_.isEmpty() && !cancelling_)
             engineFailure_ = message;
         failQueued(launcher, message);
@@ -419,10 +468,15 @@ QStringList TaskScheduler::enqueueRequests(const QString &launcher, const QList<
                 : compatibilityIssue(installation, snapshot, trial);
             if (!issue.isEmpty() && (!project.isEmpty() || trial))
                 fail(issue);
+            const auto capability = compatibilityOperation(snapshot);
+            const auto family = snapshot.value("family").toString();
+            const auto language = compatibilityLanguage(snapshot);
             snapshot["compatibility_trial"] = trial;
+            snapshot.remove("adaptation_test_scope");
+            if (!trial && installation.includesTest(capability, family, language))
+                snapshot["adaptation_test_scope"] = installation.testScope;
             if (!snapshot.contains("compat_fingerprint"))
-                snapshot["compat_fingerprint"] = installation.operationFingerprint(compatibilityOperation(snapshot),
-                    snapshot.value("family").toString(), snapshot.value("asr_language").toString("zh"));
+                snapshot["compat_fingerprint"] = installation.operationFingerprint(capability, family, language);
             if (!snapshot.contains("compat_package"))
                 snapshot["compat_package"] = installation.package();
             if (!snapshot.contains("compat_adapter"))
@@ -471,8 +525,34 @@ void TaskScheduler::startEngine(const QString &launcher)
         const auto installation = compatibility_.inspect(launcher);
         engine_.start(launcher, root_ + "/engine-start.log", installation.adapter);
     } catch (const std::exception &error) {
+        recordTestStartup(launcher, false);
         failQueued(launcher, QString::fromUtf8(error.what()));
         QTimer::singleShot(0, this, &TaskScheduler::next);
+    }
+}
+
+void TaskScheduler::recordTestStartup(const QString &launcher, bool ready)
+{
+    if (!compatibility_.testing())
+        return;
+    try {
+        const auto installation = compatibility_.inspect(launcher);
+        if (!installation.includesTest("start"))
+            return;
+        const auto proof = ready ? installation.testReceipt("start") : QJsonObject();
+        QSqlQuery query;
+        query.prepare("CREATE TABLE IF NOT EXISTS adaptation_start_checks (scope TEXT NOT NULL,"
+                      " launcher TEXT NOT NULL COLLATE NOCASE, checked TEXT NOT NULL, proof BLOB NOT NULL,"
+                      " PRIMARY KEY(scope,launcher))");
+        execute(query);
+        query.prepare("INSERT OR REPLACE INTO adaptation_start_checks(scope,launcher,checked,proof) VALUES(?,?,?,?)");
+        query.addBindValue(installation.testScope);
+        query.addBindValue(installation.directory + "/go-webui.bat");
+        query.addBindValue(QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs));
+        query.addBindValue(json(proof));
+        execute(query);
+    } catch (const std::exception &error) {
+        emit failed(QStringLiteral("无法记录本机启动验收：%1").arg(QString::fromUtf8(error.what())));
     }
 }
 
@@ -547,6 +627,10 @@ void TaskScheduler::next()
             fail(resourceIssue);
         auto payload = activeRequest_;
         activeEngineFingerprint_ = installation.fingerprint;
+        if (activeRequest_.value("adaptation_test_scope").toString() == installation.testScope
+            && !activeRequest_.value("compatibility_trial").toBool())
+            activeTestReceipt_ = installation.testReceipt(compatibilityOperation(activeRequest_),
+                activeRequest_.value("family").toString(), compatibilityLanguage(activeRequest_));
         if (operation == "synthesize") {
             checkOutputDirectory(outputRootForRequest(root_, activeRequest_));
             const auto launcher = engine_.root() + "/go-webui.bat";
@@ -676,6 +760,7 @@ void TaskScheduler::finish(bool processSucceeded, QString message)
         settle({});
         return;
     }
+    QJsonObject failure;
     try {
         if (processSucceeded) {
             QJsonObject result;
@@ -693,6 +778,16 @@ void TaskScheduler::finish(bool processSucceeded, QString message)
             if (activeEngineFingerprint_ == engineFingerprint(engine_.root())) {
                 result["engine_fingerprint"] = activeEngineFingerprint_;
                 result["gradio_version"] = engine_.gradioVersion();
+                if (!activeTestReceipt_.isEmpty()) {
+                    const auto installation = compatibility_.inspect(engine_.root() + "/go-webui.bat");
+                    const auto current = installation.testReceipt(compatibilityOperation(activeRequest_),
+                        activeRequest_.value("family").toString(), compatibilityLanguage(activeRequest_));
+                    if (current == activeTestReceipt_) {
+                        auto proof = current;
+                        proof["verified_at"] = QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs);
+                        result["adaptation_test"] = proof;
+                    }
+                }
             }
             if (activeRequest_.value("operation") == "synthesize") {
                 startArchive(std::move(result));
@@ -723,13 +818,20 @@ void TaskScheduler::finish(bool processSucceeded, QString message)
         }
         if (!engineFailure_.isEmpty())
             message = engineFailure_;
+        const auto operation = activeRequest_.value("operation").toString();
+        failure = trainingFailureRecord(jobPath_, operation, detail);
+        if (!failure.value("message").toString().isEmpty() && engineFailure_.isEmpty())
+            message = failure.value("message").toString();
         if (message.isEmpty())
             message = QStringLiteral("任务中断，详情见任务日志");
-        message = recoveryHint(message, detail, activeRequest_.value("operation").toString());
+        message = recoveryHint(message, detail, operation);
     } catch (const std::exception &error) {
         message = QString::fromUtf8(error.what());
+        const auto operation = activeRequest_.value("operation").toString();
+        if (!operation.isEmpty() && operation != "synthesize")
+            failure["phase"] = operationLabel(operation);
     }
-    settle({}, message);
+    settle({}, message, failure);
 }
 
 void TaskScheduler::startArchive(QJsonObject result)
@@ -756,6 +858,15 @@ void TaskScheduler::startArchive(QJsonObject result)
         result["external_output"] = true;
     result["archive_version"] = 2;
     result["archive_job"] = active_;
+    auto proof = result.value("adaptation_test").toObject();
+    if (!proof.isEmpty()) {
+        if (output.startsWith(root_ + '/', Qt::CaseInsensitive)) {
+            proof["wave"] = QDir(root_).relativeFilePath(output);
+            result["adaptation_test"] = proof;
+        } else {
+            result.remove("adaptation_test");
+        }
+    }
     save(jobPath_ + "/completion.json", json(storedWorkspacePaths(result)));
 
     const auto bytes = result.value("bytes").toInteger();
@@ -799,12 +910,13 @@ void TaskScheduler::finishArchive()
     settle({}, message);
 }
 
-void TaskScheduler::settle(const QJsonObject &result, const QString &message)
+void TaskScheduler::settle(const QJsonObject &result, const QString &message, const QJsonObject &failure)
 {
     const auto id = std::exchange(active_, {});
     jobPath_.clear();
     activeRequest_ = {};
     activeVoiceVersion_ = {};
+    activeTestReceipt_ = {};
     activeEngineFingerprint_.clear();
     engineFailure_.clear();
     const bool cancelled = std::exchange(cancelling_, false);
@@ -824,7 +936,7 @@ void TaskScheduler::settle(const QJsonObject &result, const QString &message)
                                             : QStringLiteral("当前任务已停止"));
             emit this->cancelled(id);
         } else if (result.isEmpty()) {
-            update(id, "failed", message);
+            update(id, "failed", message, failure.isEmpty() ? QJsonObject() : QJsonObject{{"failure", failure}});
             emit failed(message);
         } else {
             update(id, "succeeded", {}, result);

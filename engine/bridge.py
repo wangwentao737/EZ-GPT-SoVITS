@@ -108,6 +108,14 @@ class InterfaceChanged(ValueError):
     pass
 
 
+class TrainingFailure(ValueError):
+    def __init__(self, phase, message, retry, clip=""):
+        super().__init__(message)
+        self.details = {"phase": phase, "message": message, "retry": retry}
+        if clip:
+            self.details["clip_name"] = clip
+
+
 def check_cancel(marker):
     if marker is not None and marker.exists():
         raise Cancelled
@@ -505,7 +513,10 @@ def annotated_samples(annotation, clips, cancel, inspect_audio):
         if clip.name.casefold() in names:
             raise ValueError(f"训练片段文件名重复：{clip.name}。请移除重复项或重命名片段后重新标注。")
         if inspect_audio:
-            inspect_wav(clip, cancel=cancel)
+            try:
+                inspect_wav(clip, cancel=cancel)
+            except (OSError, RuntimeError, ValueError) as error:
+                raise TrainingFailure("核对标注与录音", f"无法读取训练片段：{clip.name}", "prepare", clip.name) from error
         names.add(clip.name.casefold())
         languages[clip.name] = language
         rows.append((clip, speaker, language, text))
@@ -563,13 +574,14 @@ def preparation_inputs(job, annotation, clips, rows, snapshot, cancel):
 
 
 def read_dataset_index(path, width, cancel, header=None):
+    phase = "语义提取" if header is not None else "文本特征提取"
     if not path.is_file():
-        raise FileNotFoundError(f"缺少预处理索引：{path.name}。请重新准备训练数据。")
+        raise TrainingFailure(phase, f"{phase}阶段缺少预处理索引：{path.name}", "prepare")
     rows = {}
     names = set()
     with path.open(encoding="utf-8-sig") as stream:
         if header is not None and stream.readline().rstrip("\r\n") != header:
-            raise ValueError(f"预处理索引表头无效：{path.name}")
+            raise TrainingFailure(phase, f"预处理索引表头无效：{path.name}", "prepare")
         for line_number, line in enumerate(stream, start=2 if header is not None else 1):
             check_cancel(cancel)
             line = line.rstrip("\r\n")
@@ -578,18 +590,20 @@ def read_dataset_index(path, width, cancel, header=None):
             fields = line.split("\t")
             name = fields[0]
             if len(fields) != width or not all(field.strip() for field in fields):
-                raise ValueError(f"预处理索引记录不完整：{path.name} 第 {line_number} 行 · {name or '缺少样本名'}")
+                raise TrainingFailure(phase,
+                                      f"预处理索引记录不完整：{path.name} 第 {line_number} 行 · {name or '缺少样本名'}",
+                                      "prepare")
             if any(character in name for character in '/\\:|') or name.endswith((".", " ")):
                 raise ValueError(f"预处理索引包含无效的样本名：{name}")
             if name.casefold() in names:
-                raise ValueError(f"预处理索引包含重复样本：{path.name} · {name}")
+                raise TrainingFailure(phase, f"预处理索引包含重复样本：{path.name} · {name}", "prepare")
             if header is not None and any(not token.isascii() or not token.isdecimal()
                                           for token in fields[1].split()):
-                raise ValueError(f"语义索引包含无效编号：{name}")
+                raise TrainingFailure(phase, f"语义索引包含无效编号：{name}", "prepare")
             rows[name] = fields[1:]
             names.add(name.casefold())
     if not rows:
-        raise ValueError(f"预处理索引没有有效记录：{path.name}。请查看工作台的引擎日志。")
+        raise TrainingFailure(phase, f"{phase}阶段没有产出有效记录。请查看本次任务日志。", "prepare")
     return rows
 
 
@@ -609,12 +623,13 @@ def verify_dataset(directory, family, snapshot, cancel):
     else:
         originals = {name: name for name in (languages if snapshot is not None else phones)}
     expected = set(originals)
-    for filename, found in ((text_index.name, phones), (semantic_index.name, semantics)):
+    for phase, filename, found in (("文本特征提取", text_index.name, phones), ("语义提取", semantic_index.name, semantics)):
         missing = sorted(expected - set(found))
         unexpected = sorted(set(found) - expected)
         if missing or unexpected:
             samples = [f"缺少 {originals[name]}" for name in missing[:3]] + [f"多出 {name}" for name in unexpected[:3]]
-            raise ValueError(f"预处理样本不匹配：{filename} · {'、'.join(samples)}")
+            clip = originals[missing[0]] if len(missing) == 1 and not unexpected else ""
+            raise TrainingFailure(phase, f"预处理样本不匹配：{filename} · {'、'.join(samples)}", "prepare", clip)
     if len(expected) < 2:
         raise ValueError("预处理数据至少需要两个有效样本")
 
@@ -624,8 +639,11 @@ def verify_dataset(directory, family, snapshot, cancel):
         original = originals[name]
         wave = safe_path(directory / "5-wav32k" / name, directory)
         if not wave.is_file():
-            raise FileNotFoundError(f"缺少重采样音频：{original}")
-        inspect_wav(wave, cancel=cancel)
+            raise TrainingFailure("声学特征提取", f"缺少重采样音频：{original}", "prepare", original)
+        try:
+            inspect_wav(wave, cancel=cancel)
+        except (OSError, RuntimeError, ValueError) as error:
+            raise TrainingFailure("声学特征提取", f"无法读取重采样音频：{original}", "prepare", original) from error
         artifacts.append(Path("5-wav32k") / name)
 
         features = ["4-cnhubert"]
@@ -637,7 +655,9 @@ def verify_dataset(directory, family, snapshot, cancel):
         for group in features:
             feature = safe_path(directory / group / f"{name}.pt", directory)
             if not feature.is_file() or not zipfile.is_zipfile(feature):
-                raise ValueError(f"特征缺失或文件不完整：{group}/{original}.pt。请重新准备训练数据。")
+                phase = "文本特征提取" if group == "3-bert" else "声学特征提取"
+                raise TrainingFailure(phase, f"特征缺失或文件不完整：{group}/{original}.pt。请重新准备训练数据。",
+                                      "prepare", original)
             artifacts.append(Path(group) / f"{name}.pt")
     return artifacts, len(expected)
 
@@ -743,6 +763,56 @@ def find_resume_checkpoint(data, job, engine, settings, signature, parent_id, ca
         raise ValueError("检查点的训练轮次或优化器状态不可用于继续训练")
     check_cancel(cancel)
     return checkpoint, checkpoint.relative_to(original), epoch, None if is_sovits else state
+
+
+def check_project_training(request_path):
+    request = json.loads(safe_path(request_path).read_text(encoding="utf-8"))
+    engine = safe_path(request["engine"])
+    data = safe_path(request["data"])
+    project = safe_path(request["project"], data / "projects")
+    dataset = safe_path(request["dataset"], engine / "logs")
+    annotation = safe_path(request["annotation"], project)
+    clips = safe_path(request["source"], project)
+    family = request["family"]
+    if family not in FAMILIES:
+        raise ValueError("项目备份中的模型家族不受支持。")
+    manifest = safe_path(dataset / "ez-dataset.json", dataset)
+    snapshot = json.loads(manifest.read_text(encoding="utf-8"))
+    original = request["source_annotation_sha256"]
+    labels, _ = annotated_samples(annotation, clips, None, inspect_audio=True)
+    if (snapshot["family"] != family or snapshot["annotation_sha256"] != original
+            or snapshot["samples"] != labels["samples"]
+            or labels["annotation_sha256"] != request["restored_annotation_sha256"]):
+        raise ValueError("训练产物与恢复后的标注不一致，请重新准备训练数据。")
+    snapshot["annotation_sha256"] = labels["annotation_sha256"]
+    artifacts, count = verify_dataset(dataset, family, snapshot, None)
+    epoch = 0
+    if receipt := request.get("receipt"):
+        stage = receipt["operation"]
+        if stage not in RESUME_TRAINERS or family != "v5turbo" or receipt["family"] != family:
+            raise ValueError("备份中的续训阶段或家族无效。")
+        settings = {key: receipt[key] for key in ("operation", "family", "gpu", "batch", "epochs")}
+        settings.update(dataset=str(dataset), project=str(project))
+        base = FAMILIES[family][1 if stage == "train_sovits" else 0]
+        signature = resume_signature(engine, dataset, artifacts, snapshot, settings, f"{MODELS}/{base}", None)
+        old_signature = receipt["resume_signature"].copy()
+        if old_signature.get("annotation") != original:
+            raise ValueError("备份中的检查点与原标注不一致。")
+        old_signature["annotation"] = labels["annotation_sha256"]
+        if signature is None or old_signature != signature:
+            raise ValueError("目标整合包的配置、底模或训练数据摘要与原检查点不一致。")
+        parent = request["job_id"]
+        receipt_path = safe_path(data / "jobs" / parent / "training-run.json", data / "jobs")
+        run = safe_path(request["checkpoints"], engine / "logs")
+        receipt_path.write_text(json.dumps({
+            **settings, "checkpoints": str(run), "sample_count": count, "resume_signature": signature,
+        }, ensure_ascii=False), encoding="utf-8")
+        _, _, epoch, _ = find_resume_checkpoint(data, data / "jobs" / "validate", engine,
+                                                settings, signature, parent, None)
+    temporary = safe_path(dataset / "ez-dataset.json.partial", dataset)
+    temporary.write_text(json.dumps(snapshot, ensure_ascii=False), encoding="utf-8")
+    os.replace(temporary, manifest)
+    publish(sample_count=count, resume_epoch=epoch)
 
 
 def require_resume_trace(log, offset, stage, run, epoch):
@@ -869,7 +939,7 @@ def run_training(client, engine, data, job, request, cancel):
         if hashlib.sha256(annotation.read_bytes()).hexdigest() != snapshot["annotation_sha256"]:
             raise ValueError("预处理时标注发生变更，请重新准备训练数据")
         if not any((experiment_dir / "4-cnhubert").glob("*.pt")):
-            raise ValueError("未生成音频特征。请在引擎日志中查看录音读取或特征提取错误。")
+            raise TrainingFailure("声学特征提取", "未生成音频特征。请在本次任务日志中查看录音读取或特征提取错误。", "prepare")
         _, sample_count = verify_dataset(experiment_dir, family, snapshot, cancel)
         receipt = safe_path(experiment_dir / "ez-dataset.json", experiment_dir)
         temporary = safe_path(experiment_dir / "ez-dataset.json.partial", experiment_dir)
@@ -1005,7 +1075,11 @@ def main(request_file):
         if CONTRACT["id"] == "0725-cu124":
             raise ValueError("0725-cu124 适配器当前只处理语音合成")
         client = main_client(psutil.Process(request["webui_pid"]), request["main_port"])
-        run_training(client, engine, data, job, request, cancel)
+        try:
+            run_training(client, engine, data, job, request, cancel)
+        except TrainingFailure as error:
+            print("EZ_FAILURE " + json.dumps(error.details, ensure_ascii=True), flush=True)
+            raise
 
 
 def synthesis_worker():
@@ -1053,6 +1127,8 @@ if __name__ == "__main__":
             raise ValueError("桥接器加载了错误的适配契约")
         if sys.argv[2] == "--synthesis-worker":
             synthesis_worker()
+        elif sys.argv[2] == "--check-project-training":
+            check_project_training(sys.argv[3])
         else:
             main(sys.argv[2])
     except Cancelled:
